@@ -34,6 +34,14 @@ final class UsageModel: ObservableObject {
         }
     }
     let history: UsageHistory
+    /// Says a sign-in has lapsed; at most once per lapse. Nil in a model that
+    /// isn't live, which never alerts.
+    var signedOutAlert: (() -> Void)?
+    /// Holds "already alerted for this lapse" across launches, so a relaunch while
+    /// still signed out stays quiet.
+    private let store: UserDefaults
+    private static let signInAlertedKey = "signInAlerted"
+    private let live: Bool
     /// Seconds after a window's reset to fire the next anchor.
     private let anchorDelayAfterReset: TimeInterval = 60
     /// Mirrors the CLI's own anchor guard: once it has attempted a probe, no
@@ -54,10 +62,14 @@ final class UsageModel: ObservableObject {
 
     /// `live: false` builds a model that never polls, anchors or alerts — for
     /// rendering the panel from fixed data (scripts/snapshot.sh).
-    init(live: Bool = true, history: UsageHistory = UsageHistory()) {
+    init(live: Bool = true, history: UsageHistory = UsageHistory(),
+         store: UserDefaults = .standard) {
         self.history = history
+        self.store = store
+        self.live = live
         guard live else { return }
         Notifier.shared.start(requestingAccess: alerts)
+        signedOutAlert = { Notifier.shared.signedOut() }
         fetch()
         timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
             self?.fetch()
@@ -196,6 +208,8 @@ final class UsageModel: ObservableObject {
     /// demand so the label-colored parts follow the menu bar's light or dark look.
     /// Non-template so the colors render.
     var menuBarImage: NSImage {
+        // Signed out, the numbers are only the last reading and would pass for live.
+        if needsSignIn { return Self.signInImage }
         let s = sessionWindow, w = weeklyWindow
         let h: CGFloat = 22
         let arrow = weeklyArrowSpec
@@ -236,6 +250,29 @@ final class UsageModel: ObservableObject {
         return img
     }
 
+    /// The menu-bar item while the CLI sign-in has lapsed: a red "!" in place of
+    /// every style, so it reads as a problem rather than as numbers.
+    private static var signInImage: NSImage {
+        let d: CGFloat = 22
+        let img = NSImage(size: NSSize(width: d, height: d), flipped: false) { _ in
+            NSColor.systemRed.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 2, y: 2, width: d - 4, height: d - 4)).fill()
+            let para = NSMutableParagraphStyle(); para.alignment = .center
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12, weight: .heavy),
+                .foregroundColor: NSColor.white,
+                .paragraphStyle: para,
+            ]
+            let ts = "!".size(withAttributes: attrs)
+            "!".draw(in: NSRect(x: 0, y: (d - ts.height) / 2, width: d, height: ts.height),
+                     withAttributes: attrs)
+            return true
+        }
+        img.isTemplate = false
+        img.accessibilityDescription = "Claude Code sign-in needed"
+        return img
+    }
+
     func refreshIfStale() {
         if let t = updatedAt, Date().timeIntervalSince(t) < 45 { return }
         fetch()
@@ -249,30 +286,54 @@ final class UsageModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isFetching = false
-                switch result {
-                case .success(let out):
-                    let now = Date()
-                    let fresh = out.windows.map {
-                        UsageWindow(
-                            name: $0.name,
-                            percent: $0.percent,
-                            left: $0.left,
-                            resetDate: $0.resets_in_seconds.map { now.addingTimeInterval(Double($0)) },
-                            blocked: $0.blocked)
-                    }
-                    self.history.record(fresh, at: now)
-                    if self.alerts { Notifier.shared.compare(old: self.windows, new: fresh) }
-                    self.windows = fresh
-                    self.updatedAt = now
-                    self.error = nil
-                    self.needsSignIn = false
-                    self.scheduleAutoAnchor()
-                case .failure(let message):
-                    self.error = Self.friendlyError(message)
-                    self.needsSignIn = message.contains("signin_required")
-                        || message.contains("no_credentials")
-                }
+                self.apply(result)
             }
+        }
+    }
+
+    /// Takes in one read of the CLI.
+    func apply(_ result: FetchResult, at now: Date = Date()) {
+        switch result {
+        case .success(let out):
+            let fresh = out.windows.map {
+                UsageWindow(
+                    name: $0.name,
+                    percent: $0.percent,
+                    left: $0.left,
+                    resetDate: $0.resets_in_seconds.map { now.addingTimeInterval(Double($0)) },
+                    blocked: $0.blocked)
+            }
+            history.record(fresh, at: now)
+            if live && alerts { Notifier.shared.compare(old: windows, new: fresh) }
+            windows = fresh
+            updatedAt = now
+            error = nil
+            // "stale" is an old reading served while the network or the sign-in is
+            // failing, so it proves nothing about the sign-in.
+            updateSignIn(signedOut: false, proven: out.token_status != "stale")
+            scheduleAutoAnchor()
+        case .failure(let message):
+            error = Self.friendlyError(message)
+            updateSignIn(signedOut: Self.isSignInFailure(message), proven: false)
+        }
+    }
+
+    /// A failure only a fresh login fixes, as opposed to being offline, rate
+    /// limited or the service erroring.
+    static func isSignInFailure(_ message: String) -> Bool {
+        message.contains("signin_required") || message.contains("no_credentials")
+    }
+
+    /// Alerts once when the sign-in lapses; only a read that proves it works again
+    /// arms the next alert.
+    private func updateSignIn(signedOut: Bool, proven: Bool) {
+        needsSignIn = signedOut
+        if signedOut {
+            guard !store.bool(forKey: Self.signInAlertedKey) else { return }
+            store.set(true, forKey: Self.signInAlertedKey)
+            if alerts { signedOutAlert?() }
+        } else if proven {
+            store.removeObject(forKey: Self.signInAlertedKey)
         }
     }
 

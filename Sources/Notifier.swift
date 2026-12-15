@@ -1,9 +1,10 @@
 import Foundation
 import UserNotifications
 
-/// The few alerts worth interrupting for: a limit running low, a limit hit, and a
-/// limit coming back. Each fires on a change between two readings, so launching
-/// into a state that's already low stays quiet instead of repeating old news.
+/// The few alerts worth interrupting for: a limit running low, a limit hit, a
+/// limit coming back, and the sign-in lapsing. The limit ones fire on a change
+/// between two readings, so launching into a state that's already low stays
+/// quiet instead of repeating old news; the sign-in one fires once per lapse.
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
     /// "Running low" fires when a limit drops to this much left.
@@ -34,6 +35,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 post("\(w.displayName) limit running low", "\(Int(l.rounded()))% left\(reset)")
             }
         }
+    }
+
+    /// The CLI sign-in has lapsed, so readings have stopped until someone logs in.
+    func signedOut() {
+        post("Claude Code signed out", "Sign in to get usage again")
     }
 
     private func post(_ title: String, _ body: String) {
