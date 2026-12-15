@@ -113,7 +113,7 @@ The app keeps a week of its own readings in `~/Library/Application Support/Claud
 No server, no account, no analytics. Everything Claudius does is in this repo, and Homebrew builds it from this source on your Mac.
 
 **What it reads**
-- Your Claude Code sign-in token, from the Keychain entry Claude Code created (`Claude Code-credentials`), using macOS's own `security` tool — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L121-L135). It never changes or copies it.
+- Your Claude Code sign-in token, from the Keychain entry Claude Code created (`Claude Code-credentials`), using macOS's own `security` tool — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L121-L135). It never changes, renews or copies it: only Claude Code renews its own sign-in.
 - Your local Claude Code transcripts in `~/.claude/projects` — timestamps, token counts and titles, for cache warmth and consumption — plus session names from `~/.claude/sessions` and the Claude desktop app's session list — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L486-L640).
 
 **What it sends**
@@ -123,7 +123,6 @@ No server, no account, no analytics. Everything Claudius does is in this repo, a
 **When it runs Anthropic's `claude` CLI** — each time a one-line "reply with just: ok" message that uses a sliver of quota:
 - **Auto-refresh 5h limit** (off by default) and the ⚡ button: one Haiku message to start a 5-hour window — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L173-L198).
 - **Keep warm** (🔥, off for every session until you turn it on) and ↻: one message to that session to keep its cache warm; it refuses sessions that are already cold — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L883-L941).
-- **Expired sign-in**: one Haiku message so Claude Code refreshes its own token, at most every 30 minutes — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L200-L207).
 - **Sign in** button: opens Terminal running `claude auth login` — Anthropic's own login.
 
 **What it stores, on your Mac only**
@@ -186,7 +185,7 @@ Not yet — Claudius is a native macOS app.
 
 **There's no login, and Claudius never sees your credentials.** It doesn't have an account system. It reads the OAuth token that **Claude Code already stores in your macOS Keychain** when you run `claude` and sign in — so if you can use Claude Code, Claudius works. Nothing is sent anywhere except the call to Anthropic's own usage endpoint.
 
-Claude Code refreshes that token as you use it, so this is normally invisible. If the token ever expires and can't be refreshed, the app says **"Claude Code CLI sign-in needed"** and offers a **Sign in** button that opens Terminal running `claude auth login` — Anthropic's own login flow does the work, and Claudius picks the new token up automatically.
+Claude Code renews that token as you use it, so this is normally invisible; Claudius never renews it itself. If the sign-in ever lapses, the menu-bar item turns into a red **!**, one notification says so, and the panel offers a **Sign in** button that opens Terminal running `claude auth login` — Anthropic's own login flow does the work, and Claudius picks the new token up automatically.
 
 </details>
 

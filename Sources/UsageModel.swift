@@ -37,6 +37,9 @@ final class UsageModel: ObservableObject {
     /// Says a sign-in has lapsed; at most once per lapse. Nil in a model that
     /// isn't live, which never alerts.
     var signedOutAlert: (() -> Void)?
+    /// True when another watcher on this Mac already sends that alert, so a
+    /// lapse gives one notification in all.
+    var alertedElsewhere: () -> Bool = { false }
     /// Holds "already alerted for this lapse" across launches, so a relaunch while
     /// still signed out stays quiet.
     private let store: UserDefaults
@@ -70,6 +73,7 @@ final class UsageModel: ObservableObject {
         guard live else { return }
         Notifier.shared.start(requestingAccess: alerts)
         signedOutAlert = { Notifier.shared.signedOut() }
+        alertedElsewhere = { SignInWatchers.pilotRunning() }
         fetch()
         timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
             self?.fetch()
@@ -320,8 +324,11 @@ final class UsageModel: ObservableObject {
 
     /// A failure only a fresh login fixes, as opposed to being offline, rate
     /// limited or the service erroring.
+    /// Matches the backend's status words and the sentence some copies print in
+    /// their place.
     static func isSignInFailure(_ message: String) -> Bool {
         message.contains("signin_required") || message.contains("no_credentials")
+            || message.contains("signed out")
     }
 
     /// Alerts once when the sign-in lapses; only a read that proves it works again
@@ -331,7 +338,7 @@ final class UsageModel: ObservableObject {
         if signedOut {
             guard !store.bool(forKey: Self.signInAlertedKey) else { return }
             store.set(true, forKey: Self.signInAlertedKey)
-            if alerts { signedOutAlert?() }
+            if alerts && !alertedElsewhere() { signedOutAlert?() }
         } else if proven {
             store.removeObject(forKey: Self.signInAlertedKey)
         }
@@ -558,8 +565,7 @@ final class UsageModel: ObservableObject {
 
     /// While the login is open, check every few seconds so the app flips back to
     /// live numbers the moment it succeeds, rather than sitting on a stale error
-    /// for up to a full poll interval. Costs nothing: while signed out the CLI
-    /// answers locally without touching the network.
+    /// for up to a full poll interval. Costs no quota: a usage read spends none.
     private func watchForSignIn() {
         signInWatch?.invalidate()
         var ticks = 0
@@ -596,9 +602,13 @@ final class UsageModel: ObservableObject {
             let mins = max(1, Int((Double(secs) / 60).rounded()))
             return "Rate-limited by Anthropic — retrying in ~\(mins)m"
         }
-        if s.contains("no_credentials") || s.contains("signin_required") {
+        if isSignInFailure(s) {
             return "Claude Code CLI sign-in needed — separate from the desktop app"
         }
+        if s.contains("token_expired") || s.contains("sign-in expired") {
+            return "Sign-in expired — Claude Code renews it when next used"
+        }
+        if s.contains("keychain_unreadable") { return "Couldn't read the Keychain — will retry" }
         if s.contains("stale_token") { return "Session token expired — refreshing…" }
         if let code = number(after: #"http_error_\d+"#) { return "Anthropic API error (\(code))" }
         if s.contains("timed out") { return "Request timed out — will retry" }
@@ -612,7 +622,9 @@ final class UsageModel: ObservableObject {
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: cliPath)
-        proc.arguments = ["--json", "--auto-refresh"]
+        // No --auto-refresh: only Claude Code itself may renew its sign-in, and an
+        // older backend would still renew on that flag.
+        proc.arguments = ["--json"]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + NSHomeDirectory() + "/.local/bin"
         proc.environment = env
@@ -636,5 +648,18 @@ final class UsageModel: ObservableObject {
         let message = (String(data: stderrData, encoding: .utf8) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return .failure(message.isEmpty ? "no usage data (exit \(proc.terminationStatus))" : message)
+    }
+}
+
+/// Other watchers of the same sign-in that send their own alert.
+enum SignInWatchers {
+    static let pilotFile = NSHomeDirectory() + "/.local/share/pilot-items/signin.json"
+    /// Pilot's board rewrites this file every few minutes while it runs and
+    /// sends one notification per lapse itself. A stale file is a stopped board.
+    static func pilotRunning(path: String = pilotFile, now: Date = Date()) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let at = obj["at"] as? Double else { return false }
+        return now.timeIntervalSince1970 - at / 1000 < 20 * 60
     }
 }
