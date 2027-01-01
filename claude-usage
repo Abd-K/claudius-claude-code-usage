@@ -67,10 +67,10 @@ BACKOFF_MAX_SECONDS = 30 * 60
 # auto-anchor path.
 ANCHOR_GUARD_SECONDS = 30 * 60
 ANCHOR_RETRY_SECONDS = 2 * 60
-# The message that has Claude Code renew an expired sign-in: how long to wait
-# after one that failed, and after one that went out and left it expired (an
-# API key in use instead, say), when more of them would only spend usage.
-RENEW_RETRY_SECONDS = 30 * 60
+# The message that has Claude Code renew an expired sign-in: the least time
+# between two, and the wait after one that went out and left it expired (an API
+# key in use instead, say), when more of them would only spend usage.
+RENEW_GUARD_SECONDS = 30 * 60
 RENEW_USELESS_SECONDS = 24 * 3600
 # Prompt-cache lifetime we assume for keep-alive. Past this a session is cold and
 # we refuse to warm it — resurrecting a dead cache is a full re-read for nothing.
@@ -243,16 +243,17 @@ def renew_by_message(state):
     """Run Claude Code once so it renews its own sign-in. Returns whether it ran:
     one refused for a used-up limit has still renewed it, so the caller looks at
     the sign-in again rather than at the message."""
-    wait = state.get("renew_after", 0) - now_utc().timestamp()
-    if 0 < wait <= RENEW_USELESS_SECONDS:
+    since = now_utc().timestamp() - state.get("last_renew", 0)
+    if 0 <= since < (RENEW_USELESS_SECONDS if state.get("renew_useless") else RENEW_GUARD_SECONDS):
         return False
-    state["renew_after"] = now_utc().timestamp() + RENEW_RETRY_SECONDS
+    state["last_renew"] = now_utc().timestamp()
+    state["renew_useless"] = False
     save_state(state)
     ok, _ = run_claude_probe()
     if ok:
-        # Lifted by the next working read, so it only holds if this didn't help.
+        # Until a working read says otherwise.
         state = load_state()
-        state["renew_after"] = now_utc().timestamp() + RENEW_USELESS_SECONDS
+        state["renew_useless"] = True
         save_state(state)
     return True
 
@@ -364,7 +365,7 @@ def get_usage(auto_refresh, allow_cache=True):
             raw, code, retry_after = fetch_usage(creds["accessToken"])
 
     if raw is not None:
-        renewed = state.pop("renew_after", None) is not None
+        renewed = state.pop("renew_useless", False)
         if renewed or state.get("signin") != "ok":
             note_signin(state, "ok")
         save_cache(raw)

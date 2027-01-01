@@ -111,8 +111,9 @@ class SignInTests(unittest.TestCase):
         self.assertEqual(self.read(renew=True)[:2], (READING, "ok"))
         self.assertEqual(self.fetch.call_args.args[0], "renewed")
         self.probe.assert_called_once()
-        self.assertNotIn("renew_after", self.state)
+        self.assertNotIn("renew_useless", self.state)
         self.keychain = [("ok", creds(expires_in_hours=-1))]
+        self.state["last_renew"] = NOW.timestamp() - 8 * 3600
         self.assertEqual(self.read(renew=True)[1], "ok")
         self.assertEqual(self.probe.call_count, 2)
 
@@ -121,27 +122,39 @@ class SignInTests(unittest.TestCase):
         self.renews(ok=False)
         self.assertEqual(self.read(renew=True)[:2], (READING, "ok"))
 
-    def wait_after(self, ok):
-        """Minutes until an expired sign-in this message left expired gets another."""
+    def sends_again_after(self, minutes):
+        before = self.probe.call_count
+        self.state["last_renew"] = NOW.timestamp() - minutes * 60
+        self.read(renew=True)
+        return self.probe.call_count > before
+
+    def message_that_left_it_expired(self, ok):
         self.keychain = [("ok", creds(expires_in_hours=-1))]
         self.probe.return_value = (ok, "")
         self.assertEqual(self.read(renew=True)[1], "token_expired")
         self.assertEqual(self.read(renew=True)[1], "token_expired")
         self.probe.assert_called_once()
-        return (self.state["renew_after"] - NOW.timestamp()) / 60
 
     def test_failed_message_waits_half_an_hour(self):
-        self.assertEqual(self.wait_after(ok=False), 30)
-        self.state["renew_after"] = NOW.timestamp() - 1
-        self.read(renew=True)
-        self.assertEqual(self.probe.call_count, 2)
+        self.message_that_left_it_expired(ok=False)
+        self.assertFalse(self.sends_again_after(29))
+        self.assertTrue(self.sends_again_after(31))
 
     def test_message_that_did_not_help_waits_a_day(self):
-        self.assertEqual(self.wait_after(ok=True), 24 * 60)
+        self.message_that_left_it_expired(ok=True)
+        self.assertFalse(self.sends_again_after(23 * 60))
+        self.assertTrue(self.sends_again_after(25 * 60))
+
+    def test_token_refused_on_and_off_gets_one_message_in_half_an_hour(self):
+        self.renews()
+        for _ in range(5):
+            self.fetch.side_effect = [(None, 401, None), (READING, 200, None)]
+            self.read(renew=True)
+        self.probe.assert_called_once()
 
     def test_wait_left_by_a_wrong_clock_is_ignored(self):
         self.keychain = [("ok", creds(expires_in_hours=-1))]
-        self.state["renew_after"] = NOW.timestamp() + 90 * 86400
+        self.state["last_renew"] = NOW.timestamp() + 90 * 86400
         self.renews()
         self.assertEqual(self.read(renew=True)[1], "ok")
 
@@ -171,14 +184,14 @@ class SignInTests(unittest.TestCase):
         self.probe.assert_not_called()
 
     def test_anchor_keeps_what_its_read_changed(self):
-        self.state["renew_after"] = NOW.timestamp() + 3600
+        self.state["renew_useless"] = True
         ended = {"five_hour": {"utilization": 40, "resets_at": (NOW - timedelta(minutes=1)).isoformat()}}
         self.fetch.return_value = (ended, 200, None)
         with patch.dict(backend, log_anchor=lambda _: None), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             backend["run_anchor"](False, True)
         self.probe.assert_called_once()
-        self.assertNotIn("renew_after", self.state)
+        self.assertNotIn("renew_useless", self.state)
 
     def test_expired_token_when_logged_out_is_signed_out(self):
         self.keychain = [("ok", creds(expires_in_hours=-1))]
