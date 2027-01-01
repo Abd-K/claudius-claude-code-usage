@@ -117,7 +117,9 @@ struct SignInTests {
         check(!pilot("not json"), "broken Pilot file says nothing")
         check(!pilot(nil), "no Pilot: Claudius alerts")
 
+        LocalReadingTests.run(in: dir.appendingPathComponent("local"))
+
         if failures > 0 { print("\(failures) failed"); exit(1) }
-        print("sign-in tests passed")
+        print("app tests passed")
     }
 }

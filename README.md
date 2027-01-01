@@ -115,6 +115,7 @@ No server, no account, no analytics. Everything Claudius does is in this repo, a
 **What it reads**
 - Your Claude Code sign-in token, from the Keychain entry Claude Code created (`Claude Code-credentials`), using macOS's own `security` tool — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L121-L135). It never changes, renews or copies it: only Claude Code renews its own sign-in.
 - Your local Claude Code transcripts in `~/.claude/projects` — timestamps, token counts and titles, for cache warmth and consumption — plus session names from `~/.claude/sessions` and the Claude desktop app's session list — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L486-L640).
+- Where the Pilot board runs on the same Mac, its sign-in status and its own 5-hour and weekly readings in `~/.local/share/pilot-items` — the readings only while Claude Code's sign-in waits to be renewed.
 
 **What it sends**
 - Your token to Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`) — the same data `/usage` shows, at most once every two minutes — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L226-L245).

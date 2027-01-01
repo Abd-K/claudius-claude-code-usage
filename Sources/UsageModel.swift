@@ -40,6 +40,12 @@ final class UsageModel: ObservableObject {
     /// True when another watcher on this Mac already sends that alert, so a
     /// lapse gives one notification in all.
     var alertedElsewhere: () -> Bool = { false }
+    /// A reading another program on this Mac took itself, for the hours when the
+    /// sign-in's access token has run out and nothing here can read usage.
+    var readingElsewhere: (Date) -> LocalReading? = { _ in nil }
+    /// The two backend calls, replaceable so tests never reach the real one.
+    var readUsage: () -> FetchResult = { UsageModel.runCLI() }
+    var requestAnchor: (_ force: Bool) -> (AnchorOutcome, String) = { UsageModel.runAnchor(force: $0) }
     /// Holds "already alerted for this lapse" across launches, so a relaunch while
     /// still signed out stays quiet.
     private let store: UserDefaults
@@ -54,6 +60,8 @@ final class UsageModel: ObservableObject {
     private var timer: Timer?
     private var signInWatch: Timer?
     private var anchorTimer: Timer?
+    /// When the next auto-anchor is due, if one is armed.
+    var nextAnchor: Date? { anchorTimer?.fireDate }
     private var anchorRetryTimer: Timer?
     private var anchorRetries = 0
     private let maxAnchorRetries = 6
@@ -61,6 +69,11 @@ final class UsageModel: ObservableObject {
     /// Until this time an attempt could only be refused by the CLI's guard, so
     /// the 2-minute poll holds off instead of spending a usage read per tick.
     private var anchorHoldUntil: Date?
+    /// The auto-anchor trouble now in `probeResult`, so it can be taken down once
+    /// it no longer holds without touching the result of a manual request.
+    private var anchorTrouble: String?
+    /// True while the numbers on screen come from `readingElsewhere`.
+    private var onLocalReading = false
     private static var cliPath: String { Backend.path }
 
     /// `live: false` builds a model that never polls, anchors or alerts — for
@@ -74,6 +87,7 @@ final class UsageModel: ObservableObject {
         Notifier.shared.start(requestingAccess: alerts)
         signedOutAlert = { Notifier.shared.signedOut() }
         alertedElsewhere = { SignInWatchers.pilotRunning() }
+        readingElsewhere = { LocalReading.fromPilot(now: $0) }
         fetch()
         timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
             self?.fetch()
@@ -286,7 +300,7 @@ final class UsageModel: ObservableObject {
         guard !isFetching else { return }
         isFetching = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Self.runCLI()
+            guard let result = self?.readUsage() else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isFetching = false
@@ -307,19 +321,37 @@ final class UsageModel: ObservableObject {
                     resetDate: $0.resets_in_seconds.map { now.addingTimeInterval(Double($0)) },
                     blocked: $0.blocked)
             }
+            onLocalReading = false
             history.record(fresh, at: now)
-            if live && alerts { Notifier.shared.compare(old: windows, new: fresh) }
-            windows = fresh
-            updatedAt = now
-            error = nil
+            show(fresh, readAt: now)
             // "stale" is an old reading served while the network or the sign-in is
             // failing, so it proves nothing about the sign-in.
             updateSignIn(signedOut: false, proven: out.token_status != "stale")
             scheduleAutoAnchor()
         case .failure(let message):
+            let signedOut = Self.isSignInFailure(message)
+            // Only for an expired token: a real sign-out must never be covered.
+            if !signedOut, Self.isTokenExpired(message), let reading = readingElsewhere(now) {
+                onLocalReading = true
+                if reading.at > history.points.last?.t ?? .distantPast {
+                    history.record(reading.windows, at: reading.at)
+                }
+                show(reading.windows, readAt: reading.at)
+                updateSignIn(signedOut: false, proven: false)
+                scheduleAutoAnchor()
+                return
+            }
+            onLocalReading = false
             error = Self.friendlyError(message)
-            updateSignIn(signedOut: Self.isSignInFailure(message), proven: false)
+            updateSignIn(signedOut: signedOut, proven: false)
         }
+    }
+
+    private func show(_ fresh: [UsageWindow], readAt: Date) {
+        if live && alerts { Notifier.shared.compare(old: windows, new: fresh) }
+        windows = fresh
+        updatedAt = readAt
+        error = nil
     }
 
     /// A failure only a fresh login fixes, as opposed to being offline, rate
@@ -329,6 +361,12 @@ final class UsageModel: ObservableObject {
     static func isSignInFailure(_ message: String) -> Bool {
         message.contains("signin_required") || message.contains("no_credentials")
             || message.contains("signed out")
+    }
+
+    /// The access token ran out with nobody using Claude Code. Not a sign-out:
+    /// Claude Code renews it when next used.
+    static func isTokenExpired(_ message: String) -> Bool {
+        message.contains("token_expired") || message.contains("sign-in expired")
     }
 
     /// Alerts once when the sign-in lapses; only a read that proves it works again
@@ -381,6 +419,7 @@ final class UsageModel: ObservableObject {
             return
         }
         clearAnchorHold()
+        clearAnchorRetry()   // a window is open: nothing left to retry
         let fireAt = reset.addingTimeInterval(anchorDelayAfterReset)
         let delay = max(1, fireAt.timeIntervalSinceNow)
         anchorTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
@@ -395,13 +434,20 @@ final class UsageModel: ObservableObject {
     /// with backoff.
     /// `ignoringHold` is for the backoff retry, which owns the hold it is waiting
     /// out; every other caller must respect it.
+    /// On a local reading the CLI can't read usage and refuses every attempt, so
+    /// none is made: the first working read picks the chain up again.
     func maybeAutoAnchor(ignoringHold: Bool = false) {
         guard autoAnchor, !autoAnchorInFlight, !isProbing else { return }
+        guard !onLocalReading else {
+            if anchorTrouble != nil { clearAnchorHold() }
+            clearAnchorRetry()
+            return
+        }
         if !ignoringHold, let hold = anchorHoldUntil, hold.timeIntervalSinceNow > 0 { return }
         autoAnchorInFlight = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let (outcome, message) = Self.runAnchor(force: false)
+            let (outcome, message) = self.requestAnchor(false)
             DispatchQueue.main.async {
                 self.autoAnchorInFlight = false
                 switch outcome {
@@ -427,6 +473,13 @@ final class UsageModel: ObservableObject {
         anchorRetries = 0
         anchorRetryTimer?.invalidate()
         anchorRetryTimer = nil
+        if let trouble = anchorTrouble, probeResult == trouble { probeResult = nil }
+        anchorTrouble = nil
+    }
+
+    private func showAnchorTrouble(_ text: String) {
+        anchorTrouble = text
+        probeResult = text
     }
 
     private func clearAnchorHold() { anchorHoldUntil = nil }
@@ -456,13 +509,13 @@ final class UsageModel: ObservableObject {
         guard autoAnchor, anchorRetries < maxAnchorRetries else {
             clearAnchorRetry()
             holdAnchor(for: anchorGuardSeconds)   // out of retries: stop hammering
-            probeResult = "auto-refresh gave up (\(reason)) — will try again later"
+            showAnchorTrouble("auto-refresh gave up (\(reason)) — will try again later")
             return
         }
         anchorRetries += 1
         let delay = min(15 * 60, 60 * pow(2, Double(anchorRetries)))
         holdAnchor(for: delay)
-        probeResult = "retrying anchor in \(Int(delay / 60))m (\(reason))"
+        showAnchorTrouble("retrying anchor in \(Int(delay / 60))m (\(reason))")
         anchorRetryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             self?.maybeAutoAnchor(ignoringHold: true)
         }
@@ -474,7 +527,7 @@ final class UsageModel: ObservableObject {
         isProbing = true
         probeResult = nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let (outcome, message) = Self.runAnchor(force: true)
+            guard let (outcome, message) = self?.requestAnchor(true) else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isProbing = false
@@ -605,7 +658,7 @@ final class UsageModel: ObservableObject {
         if isSignInFailure(s) {
             return "Claude Code CLI sign-in needed — separate from the desktop app"
         }
-        if s.contains("token_expired") || s.contains("sign-in expired") {
+        if isTokenExpired(s) {
             return "Sign-in expired — Claude Code renews it when next used"
         }
         if s.contains("keychain_unreadable") { return "Couldn't read the Keychain — will retry" }
@@ -661,5 +714,95 @@ enum SignInWatchers {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let at = obj["at"] as? Double else { return false }
         return now.timeIntervalSince1970 - at / 1000 < 20 * 60
+    }
+}
+
+/// The 5-hour and weekly limits as another program on this Mac last saw them.
+/// Never a model-scoped limit, and no word on the sign-in.
+struct LocalReading {
+    let at: Date
+    let windows: [UsageWindow]
+
+    static let pilotFolder = NSHomeDirectory() + "/.local/share/pilot-items"
+    /// Pilot's own limits for its readings: older than this is unknown, and a
+    /// clock slightly ahead is still the same clock.
+    private static let fresh: TimeInterval = 20 * 60
+    private static let ahead: TimeInterval = 2 * 60
+    /// The service rounds reset times, so a window may look this much too long.
+    private static let rounding: TimeInterval = 15 * 60
+
+    /// The newest usable reading Pilot kept from its own calls, or nil.
+    static func fromPilot(folder: String = pilotFolder, now: Date = Date()) -> LocalReading? {
+        func file<T: Decodable>(_ name: String, _ type: T.Type) -> T? {
+            FileManager.default.contents(atPath: folder + "/" + name)
+                .flatMap { try? JSONDecoder().decode(type, from: $0) }
+        }
+        let limits = file("limits.json", LimitsFile.self).flatMap { f in
+            reading(at: f.at, session: f.meter("five_hour"), weekly: f.meter("seven_day"), now: now)
+        }
+        let crew = file("crew-limits.json", CrewFile.self).flatMap { f in
+            reading(at: f.at, session: f.session?.meter, weekly: f.weekly?.meter, now: now)
+        }
+        return [limits, crew].compactMap { $0 }.max { $0.at < $1.at }
+    }
+
+    private typealias Meter = (used: Double, reset: Date)
+
+    private static func reading(at ms: Double, session: Meter?, weekly: Meter?,
+                                now: Date) -> LocalReading? {
+        let at = Date(timeIntervalSince1970: ms / 1000)
+        let age = now.timeIntervalSince(at)
+        guard age >= -ahead, age <= fresh,
+              let session = session.flatMap({ window("session", $0, readAt: at, now: now) }),
+              let weekly = weekly.flatMap({ window("weekly", $0, readAt: at, now: now) })
+        else { return nil }
+        return LocalReading(at: at, windows: [session, weekly])
+    }
+
+    private static func window(_ name: String, _ m: Meter, readAt: Date, now: Date) -> UsageWindow? {
+        func make(_ used: Double) -> UsageWindow {
+            UsageWindow(name: name, percent: used, left: max(0, 100 - used),
+                        resetDate: m.reset, blocked: used >= 100)
+        }
+        let window = make(m.used)
+        // Requests in flight can run a limit a little past 100; a reset lies
+        // within one window length of the reading. Anything else is a broken file.
+        guard (0...200).contains(m.used), m.reset > readAt.addingTimeInterval(-ahead),
+              m.reset <= readAt.addingTimeInterval(window.duration + rounding) else { return nil }
+        if m.reset > now { return window }
+        // Reset since the reading: no 5-hour window is open, so none of it is used.
+        // The next weekly window's reset isn't known, so that reading is spent.
+        return name == "session" ? make(0) : nil
+    }
+
+    private struct LimitsFile: Decodable {
+        struct Limit: Decodable {
+            let kind: String?
+            let percentUsed: Double?
+            let resetsAt: String?
+        }
+        let at: Double
+        let limits: [Limit]
+
+        func meter(_ kind: String) -> Meter? {
+            guard let l = limits.first(where: { $0.kind == kind }),
+                  let used = l.percentUsed, let stamp = l.resetsAt else { return nil }
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            guard let reset = iso.date(from: stamp) ?? ISO8601DateFormatter().date(from: stamp)
+            else { return nil }
+            return (used, reset)
+        }
+    }
+
+    private struct CrewFile: Decodable {
+        struct Window: Decodable {
+            let used: Double
+            let reset: Double
+            var meter: Meter { (used, Date(timeIntervalSince1970: reset / 1000)) }
+        }
+        let at: Double
+        let session: Window?
+        let weekly: Window?
     }
 }
