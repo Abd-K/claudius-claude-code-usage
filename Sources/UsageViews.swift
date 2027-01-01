@@ -369,12 +369,7 @@ struct PopoverView: View {
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                     if model.needsSignIn {
-                        Button("Sign in to the Claude Code CLI") { model.openSignIn() }
-                            .controlSize(.small)
-                            .help("Opens Terminal and runs `claude auth login`, then picks up "
-                                  + "the new token automatically. The CLI signs in separately "
-                                  + "from the Claude desktop app, so you can be logged into the "
-                                  + "app and still need this. Claudius never sees your credentials.")
+                        signInButton("Sign in to the Claude Code CLI").controlSize(.small)
                     }
                 }
                 .padding(8)
@@ -405,6 +400,14 @@ struct PopoverView: View {
         .padding(12)
         .frame(width: 320)
         .onAppear { model.refreshIfStale() }
+    }
+
+    private func signInButton(_ title: String) -> some View {
+        Button(title) { model.openSignIn() }
+            .help("Opens Terminal and runs `claude auth login`, then picks up "
+                  + "the new token automatically. The CLI signs in separately "
+                  + "from the Claude desktop app, so you can be logged into the "
+                  + "app and still need this. Claudius never sees your credentials.")
     }
 
     private var header: some View {
@@ -462,6 +465,11 @@ struct PopoverView: View {
             .help("Anchor one now — fire a tiny request to open a fresh 5h window immediately")
 
             Spacer()
+
+            // Signed out with readings still coming in: an offer, not a warning.
+            if model.needsSignIn && model.error == nil {
+                signInButton("Sign in").controlSize(.mini)
+            }
 
             SettingsMenu(model: model, dock: dock)
         }

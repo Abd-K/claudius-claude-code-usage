@@ -1,8 +1,8 @@
 import Foundation
 
-/// Pilot's own readings stand in while the sign-in's access token has run out:
-/// only fresh and well-formed ones, never over a real sign-out, and without a
-/// word on the sign-in or a request from the auto-anchor.
+/// Pilot's own readings stand in while the sign-in can't read usage, its access
+/// token expired or its login gone: only recent and well-formed ones, and without
+/// an alert or a request from the auto-anchor.
 enum LocalReadingTests {
     static func run(in dir: URL) {
         let fm = FileManager.default
@@ -66,7 +66,7 @@ enum LocalReadingTests {
         check(read()?.windows.first?.blocked == true, "a used-up limit is limited")
 
         for (what, body) in [
-            ("older than 20 minutes", limits(at: -21 * 60)),
+            ("older than 45 minutes", limits(at: -46 * 60)),
             ("from the future", limits(at: 3 * 60)),
             ("a negative percent", limits(session: "-1")),
             ("an impossible percent", limits(weekly: "6800")),
@@ -76,7 +76,7 @@ enum LocalReadingTests {
             ("a 5-hour reset days away", limits(sessionReset: 2 * 86_400)),
             ("a weekly reset weeks away", limits(weeklyReset: 20 * 86_400)),
             ("a 5-hour reset long past", limits(sessionReset: -3600)),
-            ("a weekly limit reset since", limits(at: -600, weeklyReset: -60)),
+            ("both limits reset since", limits(at: -600, sessionReset: -60, weeklyReset: -60)),
             ("a broken reset time", limits().replacingOccurrences(of: iso(3600), with: "soon")),
             ("no time of its own", "{\"limits\": []}"),
             ("no limits", "{\"at\": \(ms(-60)), \"limits\": []}"),
@@ -85,17 +85,19 @@ enum LocalReadingTests {
             put(limits: body)
             check(read() == nil, "ignored: \(what)")
         }
-        put(crew: crew(at: -21 * 60))
+        put(crew: crew(at: -46 * 60))
         check(read() == nil, "ignored: an old crew reading")
         put(crew: crew(session: "false"))
         check(read() == nil, "ignored: a malformed crew reading")
         put()
         check(read() == nil, "no Pilot, no reading")
 
-        put(limits: limits(at: -600, session: "100", sessionReset: -60))
-        check(used(read()) == [0, 14], "a 5-hour window that has reset since has nothing used")
-        check(read()?.windows.first?.sessionIdle == true && read()?.windows.first?.blocked == false,
-              "and shows as idle, not limited")
+        put(limits: limits(at: -44 * 60))
+        check(used(read()) == [68, 14], "a reading from a gap between Pilot's is still used")
+        put(limits: limits(at: -600, sessionReset: -60))
+        check(read()?.windows.map(\.name) == ["weekly"], "a 5-hour window reset since is dropped")
+        put(crew: crew(at: -600, weeklyReset: -60))
+        check(read()?.windows.map(\.name) == ["session"], "a weekly window reset since is dropped")
 
         // --- What the app does with it ---
 
@@ -128,7 +130,7 @@ enum LocalReadingTests {
             put()
             model.apply(.failure(message), at: now)
             check(model.error == wording && !model.needsSignIn, "without Pilot, today's wording")
-            put(limits: limits(at: -21 * 60))
+            put(limits: limits(at: -46 * 60))
             model.apply(.failure(message), at: now)
             check(model.error == wording, "a stale reading leaves today's wording")
             put(limits: limits())
@@ -156,19 +158,53 @@ enum LocalReadingTests {
             check(model.error != nil, "not used for \(message)")
         }
 
-        // A real sign-out shows at once, over a fresh reading.
-        for message in ["error: signin_required", "error: no_credentials",
-                        "error: signed out — sign in to Claude Code again"] {
-            model.apply(.failure(expired[0]), at: now)
-            check(!model.needsSignIn, "the reading is on screen")
+        // Signed out with readings still coming in: shown as normal, with only the
+        // sign-in button's state set, and no alert.
+        let signOuts = ["error: signin_required", "error: no_credentials",
+                        "error: signed out — sign in to Claude Code again"]
+        for message in signOuts {
+            put(limits: limits(at: -40 * 60))
+            model.apply(live(), at: now)
+            model.apply(.failure(message), at: now)
+            check(model.needsSignIn && model.error == nil, "\(message) offers the sign-in, no warning")
+            check(model.windows.map(\.percent) == [68, 14], "\(message) shows the reading")
+            check(abs(model.updatedAt!.timeIntervalSince(now) + 2400) < 1, "with its real time")
+            check(model.menuBarImage.accessibilityDescription == nil
+                  && model.menuBarImage.size.width >= 47, "\(message) keeps the normal item")
+        }
+        check(alerts == 0, "no sign-out alert while readings come in")
+
+        // They stop: the sign-out shows as ever, alerted once for the whole lapse.
+        for message in signOuts {
+            put(limits: limits(at: -46 * 60))
             model.apply(.failure(message), at: now)
             check(model.needsSignIn && model.error?.contains("sign-in needed") == true,
-                  "never masks \(message)")
+                  "without a usable reading \(message) shows")
+            check(model.menuBarImage.accessibilityDescription == "Claude Code sign-in needed",
+                  "\(message) shows the sign-in mark")
+            put(limits: limits())
+            model.apply(.failure(message), at: now)
+            check(model.menuBarImage.accessibilityDescription == nil, "a new reading takes the mark down")
         }
-        check(alerts == 1, "readings between sign-outs neither alert nor arm another alert")
+        check(alerts == 1, "readings coming and going alert once in all")
+        put()
         model.apply(live(), at: now)
+        check(!model.needsSignIn, "a working read ends the lapse")
         model.apply(.failure("error: signin_required"), at: now)
-        check(alerts == 2, "a working read still arms the next alert")
+        check(alerts == 2, "and arms the next alert")
+
+        // A limit the readings leave out is weighed against when it was last seen.
+        var compared: [String: [Double?]] = [:]
+        model.apply(live(), at: now)
+        put(limits: limits())
+        model.apply(.failure(expired[0]), at: now)
+        model.limitAlerts = { old, new in
+            for w in new { compared[w.name] = [old.first { $0.name == w.name }?.percent, w.percent] }
+        }
+        model.apply(live(), at: now)
+        check(compared["fable"] == [30, 30] && compared["session"] == [68, 40],
+              "limit alerts carry across a local reading")
+        model.limitAlerts = nil
 
         // --- Auto-anchor ---
 
@@ -179,6 +215,13 @@ enum LocalReadingTests {
         check(requests == 0, "no request while the reading shows an open window")
         check(abs((model.nextAnchor ?? .distantPast).timeIntervalSince(now) - 3660) < 2,
               "the next one waits for that window's reset")
+
+        // Past 20 minutes a reading is still shown but plans nothing.
+        put(limits: limits(at: -21 * 60))
+        model.apply(.failure(expired[0]), at: now)
+        settle()
+        check(model.windows.map(\.percent) == [68, 14] && model.nextAnchor == nil && requests == 0,
+              "an older reading neither plans nor opens a window")
 
         // An attempt that failed leaves no retry or warning once a window is open.
         anchorAnswer = (.failed, "can't read usage (token_expired)")
@@ -192,11 +235,13 @@ enum LocalReadingTests {
 
         // Lapsed on a local reading: the backend would refuse, so nothing is asked.
         put(limits: limits(at: -600, sessionReset: -60))
-        model.apply(.failure(expired[0]), at: now)
-        model.maybeAutoAnchor(ignoringHold: true)
-        settle()
-        check(requests == 1 && model.nextAnchor == nil && model.probeResult == nil,
-              "no attempt that can only fail")
+        for message in [expired[0], signOuts[0]] {
+            model.apply(.failure(message), at: now)
+            model.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(requests == 1 && model.nextAnchor == nil && model.probeResult == nil,
+                  "no attempt that can only fail")
+        }
 
         // The sign-in works again: the chain picks up at once.
         anchorAnswer = (.sent, "ok")

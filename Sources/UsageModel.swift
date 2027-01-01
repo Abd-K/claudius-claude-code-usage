@@ -40,9 +40,15 @@ final class UsageModel: ObservableObject {
     /// True when another watcher on this Mac already sends that alert, so a
     /// lapse gives one notification in all.
     var alertedElsewhere: () -> Bool = { false }
-    /// A reading another program on this Mac took itself, for the hours when the
-    /// sign-in's access token has run out and nothing here can read usage.
+    /// A reading another program on this Mac took itself, for when the sign-in's
+    /// access token has run out or its login is gone and nothing here can read usage.
     var readingElsewhere: (Date) -> LocalReading? = { _ in nil }
+    /// Weighs each reading against the last for the limit alerts. Nil in a model
+    /// that isn't live.
+    var limitAlerts: ((_ old: [UsageWindow], _ new: [UsageWindow]) -> Void)?
+    /// The last reading of every limit, including ones a local reading leaves out,
+    /// so what changed meanwhile still alerts when that limit is read again.
+    private var lastSeen: [String: UsageWindow] = [:]
     /// The two backend calls, replaceable so tests never reach the real one.
     var readUsage: () -> FetchResult = { UsageModel.runCLI() }
     var requestAnchor: (_ force: Bool) -> (AnchorOutcome, String) = { UsageModel.runAnchor(force: $0) }
@@ -50,7 +56,6 @@ final class UsageModel: ObservableObject {
     /// still signed out stays quiet.
     private let store: UserDefaults
     private static let signInAlertedKey = "signInAlerted"
-    private let live: Bool
     /// Seconds after a window's reset to fire the next anchor.
     private let anchorDelayAfterReset: TimeInterval = 60
     /// Mirrors the CLI's own anchor guard: once it has attempted a probe, no
@@ -72,8 +77,11 @@ final class UsageModel: ObservableObject {
     /// The auto-anchor trouble now in `probeResult`, so it can be taken down once
     /// it no longer holds without touching the result of a manual request.
     private var anchorTrouble: String?
-    /// True while the numbers on screen come from `readingElsewhere`.
-    private var onLocalReading = false
+    /// When the numbers on screen were read, while they come from `readingElsewhere`.
+    private var localReadAt: Date?
+    /// A local reading older than this is still shown but decides nothing about
+    /// opening a 5-hour window.
+    private let localAnchorAge: TimeInterval = 20 * 60
     private static var cliPath: String { Backend.path }
 
     /// `live: false` builds a model that never polls, anchors or alerts — for
@@ -82,10 +90,10 @@ final class UsageModel: ObservableObject {
          store: UserDefaults = .standard) {
         self.history = history
         self.store = store
-        self.live = live
         guard live else { return }
         Notifier.shared.start(requestingAccess: alerts)
         signedOutAlert = { Notifier.shared.signedOut() }
+        limitAlerts = { Notifier.shared.compare(old: $0, new: $1) }
         alertedElsewhere = { SignInWatchers.pilotRunning() }
         readingElsewhere = { LocalReading.fromPilot(now: $0) }
         fetch()
@@ -226,8 +234,9 @@ final class UsageModel: ObservableObject {
     /// demand so the label-colored parts follow the menu bar's light or dark look.
     /// Non-template so the colors render.
     var menuBarImage: NSImage {
-        // Signed out, the numbers are only the last reading and would pass for live.
-        if needsSignIn { return Self.signInImage }
+        // Signed out, the numbers are only the last reading and would pass for live —
+        // unless they come from a reading that doesn't need this sign-in.
+        if needsSignIn && localReadAt == nil { return Self.signInImage }
         let s = sessionWindow, w = weeklyWindow
         let h: CGFloat = 22
         let arrow = weeklyArrowSpec
@@ -321,7 +330,7 @@ final class UsageModel: ObservableObject {
                     resetDate: $0.resets_in_seconds.map { now.addingTimeInterval(Double($0)) },
                     blocked: $0.blocked)
             }
-            onLocalReading = false
+            localReadAt = nil
             history.record(fresh, at: now)
             show(fresh, readAt: now)
             // "stale" is an old reading served while the network or the sign-in is
@@ -330,25 +339,27 @@ final class UsageModel: ObservableObject {
             scheduleAutoAnchor()
         case .failure(let message):
             let signedOut = Self.isSignInFailure(message)
-            // Only for an expired token: a real sign-out must never be covered.
-            if !signedOut, Self.isTokenExpired(message), let reading = readingElsewhere(now) {
-                onLocalReading = true
+            if signedOut || Self.isTokenExpired(message), let reading = readingElsewhere(now) {
+                localReadAt = reading.at
                 if reading.at > history.points.last?.t ?? .distantPast {
                     history.record(reading.windows, at: reading.at)
                 }
                 show(reading.windows, readAt: reading.at)
-                updateSignIn(signedOut: false, proven: false)
-                scheduleAutoAnchor()
+                // Usage is still readable, so a sign-out only offers its button: no
+                // alert, and none counted as sent for when this reading runs out.
+                needsSignIn = signedOut
+                scheduleAutoAnchor(at: now)
                 return
             }
-            onLocalReading = false
+            localReadAt = nil
             error = Self.friendlyError(message)
             updateSignIn(signedOut: signedOut, proven: false)
         }
     }
 
     private func show(_ fresh: [UsageWindow], readAt: Date) {
-        if live && alerts { Notifier.shared.compare(old: windows, new: fresh) }
+        if alerts { limitAlerts?(Array(lastSeen.values), fresh) }
+        for w in fresh { lastSeen[w.name] = w }
         windows = fresh
         updatedAt = readAt
         error = nil
@@ -410,11 +421,12 @@ final class UsageModel: ObservableObject {
     /// one missed reset ended the chain for good. That same poll is now the
     /// safety net rather than the thing that breaks it, which also covers a timer
     /// lost to sleep or to a fetch that failed.
-    func scheduleAutoAnchor() {
+    func scheduleAutoAnchor(at now: Date = Date()) {
         anchorTimer?.invalidate()
         anchorTimer = nil
         guard autoAnchor else { clearAnchorRetry(); clearAnchorHold(); return }
-        guard let s = openSessionWindow, let reset = s.resetDate else {
+        let tooOld = localReadAt.map { now.timeIntervalSince($0) > localAnchorAge } ?? false
+        guard !tooOld, let s = openSessionWindow, let reset = s.resetDate else {
             maybeAutoAnchor()
             return
         }
@@ -438,7 +450,7 @@ final class UsageModel: ObservableObject {
     /// none is made: the first working read picks the chain up again.
     func maybeAutoAnchor(ignoringHold: Bool = false) {
         guard autoAnchor, !autoAnchorInFlight, !isProbing else { return }
-        guard !onLocalReading else {
+        guard localReadAt == nil else {
             if anchorTrouble != nil { clearAnchorHold() }
             clearAnchorRetry()
             return
@@ -724,9 +736,10 @@ struct LocalReading {
     let windows: [UsageWindow]
 
     static let pilotFolder = NSHomeDirectory() + "/.local/share/pilot-items"
-    /// Pilot's own limits for its readings: older than this is unknown, and a
-    /// clock slightly ahead is still the same clock.
-    private static let fresh: TimeInterval = 20 * 60
+    /// As long as the backend shows a reading of its own (CACHE_STALE_SECONDS):
+    /// Pilot reads every 20 minutes, with gaps. A clock slightly ahead is still
+    /// the same clock.
+    private static let fresh: TimeInterval = 45 * 60
     private static let ahead: TimeInterval = 2 * 60
     /// The service rounds reset times, so a window may look this much too long.
     private static let rounding: TimeInterval = 15 * 60
@@ -752,27 +765,23 @@ struct LocalReading {
                                 now: Date) -> LocalReading? {
         let at = Date(timeIntervalSince1970: ms / 1000)
         let age = now.timeIntervalSince(at)
-        guard age >= -ahead, age <= fresh,
-              let session = session.flatMap({ window("session", $0, readAt: at, now: now) }),
-              let weekly = weekly.flatMap({ window("weekly", $0, readAt: at, now: now) })
+        guard age >= -ahead, age < fresh,
+              let session = session.flatMap({ window("session", $0, readAt: at) }),
+              let weekly = weekly.flatMap({ window("weekly", $0, readAt: at) })
         else { return nil }
-        return LocalReading(at: at, windows: [session, weekly])
+        // A limit that has reset since the reading is no longer known.
+        let current = [session, weekly].filter { $0.resetDate! > now }
+        return current.isEmpty ? nil : LocalReading(at: at, windows: current)
     }
 
-    private static func window(_ name: String, _ m: Meter, readAt: Date, now: Date) -> UsageWindow? {
-        func make(_ used: Double) -> UsageWindow {
-            UsageWindow(name: name, percent: used, left: max(0, 100 - used),
-                        resetDate: m.reset, blocked: used >= 100)
-        }
-        let window = make(m.used)
+    private static func window(_ name: String, _ m: Meter, readAt: Date) -> UsageWindow? {
+        let window = UsageWindow(name: name, percent: m.used, left: max(0, 100 - m.used),
+                                 resetDate: m.reset, blocked: m.used >= 100)
         // Requests in flight can run a limit a little past 100; a reset lies
         // within one window length of the reading. Anything else is a broken file.
         guard (0...200).contains(m.used), m.reset > readAt.addingTimeInterval(-ahead),
               m.reset <= readAt.addingTimeInterval(window.duration + rounding) else { return nil }
-        if m.reset > now { return window }
-        // Reset since the reading: no 5-hour window is open, so none of it is used.
-        // The next weekly window's reset isn't known, so that reading is spent.
-        return name == "session" ? make(0) : nil
+        return window
     }
 
     private struct LimitsFile: Decodable {
