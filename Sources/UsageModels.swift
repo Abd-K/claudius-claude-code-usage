@@ -153,10 +153,19 @@ extension UsageWindow {
 /// the app runs needs no relaunch.
 enum Backend {
     static var path: String {
-        let candidates = [NSHomeDirectory() + "/.local/bin/claude-usage",
-                          "/opt/homebrew/bin/claude-usage",
-                          "/usr/local/bin/claude-usage"]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? candidates[0]
+        pick([NSHomeDirectory() + "/.local/bin/claude-usage",
+              "/opt/homebrew/bin/claude-usage",
+              "/usr/local/bin/claude-usage"])
+    }
+
+    /// The first one installed, passing over a copy left by an old source install
+    /// when there is a newer one: that one calls an expired sign-in a sign-out.
+    static func pick(_ candidates: [String]) -> String {
+        let installed = candidates.filter { FileManager.default.isExecutableFile(atPath: $0) }
+        return installed.first { path in
+            let text = FileManager.default.contents(atPath: path).map { String(decoding: $0, as: UTF8.self) }
+            return text?.contains("def refresh_via_cli") != true
+        } ?? installed.first ?? candidates[0]
     }
 }
 

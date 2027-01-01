@@ -113,21 +113,22 @@ The app keeps a week of its own readings in `~/Library/Application Support/Claud
 No server, no account, no analytics. Everything Claudius does is in this repo, and Homebrew builds it from this source on your Mac.
 
 **What it reads**
-- Your Claude Code sign-in token, from the Keychain entry Claude Code created (`Claude Code-credentials`), using macOS's own `security` tool — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L121-L135). It never changes, renews or copies it: only Claude Code renews its own sign-in.
+- Your Claude Code sign-in token, from the Keychain entry Claude Code created (`Claude Code-credentials`), using macOS's own `security` tool — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L121-L135). It never changes or copies it: only Claude Code renews its own sign-in.
 - Your local Claude Code transcripts in `~/.claude/projects` — timestamps, token counts and titles, for cache warmth and consumption — plus session names from `~/.claude/sessions` and the Claude desktop app's session list — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L486-L640).
 - Where the Pilot board runs on the same Mac, its sign-in status and its own 5-hour and weekly readings in `~/.local/share/pilot-items` — the readings only while Claude Code's sign-in can't read usage.
 
 **What it sends**
-- Your token to Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`) — the same data `/usage` shows, at most once every two minutes — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L226-L245).
+- Your token to Anthropic's usage endpoint (`api.anthropic.com/api/oauth/usage`) — the same data `/usage` shows, at most once every two minutes, or every few seconds while you sign in — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L226-L245).
 - Nothing else, to anyone.
 
 **When it runs Anthropic's `claude` CLI** — each time a one-line "reply with just: ok" message that uses a sliver of quota:
 - **Auto-refresh 5h limit** (off by default) and the ⚡ button: one Haiku message to start a 5-hour window — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L173-L198).
+- **Expired sign-in**: one Haiku message so Claude Code renews its own sign-in, which runs out after about 8 hours without it. At most every 30 minutes, and only once a day if it doesn't help. Not where the Pilot board runs.
 - **Keep warm** (🔥, off for every session until you turn it on) and ↻: one message to that session to keep its cache warm; it refuses sessions that are already cold — [code](https://github.com/Abd-K/claudius-claude-code-usage/blob/84549bd520fd5e45fe5814c24eb875c84d260a73/claude-usage#L883-L941).
 - **Sign in** button: opens Terminal running `claude auth login` — Anthropic's own login.
 
 **What it stores, on your Mac only**
-- `~/.local/state/claude-usage/` — the last usage reading, a consumption cache, and a log of auto-refresh attempts.
+- `~/.local/state/claude-usage/` — the last usage reading, a consumption cache, whether Claude Code is signed in, and a log of auto-refresh attempts.
 - `~/Library/Application Support/Claudius/history.json` — a week of usage percentages for the trend line.
 
 ## FAQ
@@ -186,7 +187,7 @@ Not yet — Claudius is a native macOS app.
 
 **There's no login, and Claudius never sees your credentials.** It doesn't have an account system. It reads the OAuth token that **Claude Code already stores in your macOS Keychain** when you run `claude` and sign in — so if you can use Claude Code, Claudius works. Nothing is sent anywhere except the call to Anthropic's own usage endpoint.
 
-Claude Code renews that token as you use it, so this is normally invisible; Claudius never renews it itself. If the sign-in ever lapses, the menu-bar item turns into a red **!**, one notification says so, and the panel offers a **Sign in** button that opens Terminal running `claude auth login` — Anthropic's own login flow does the work, and Claudius picks the new token up automatically.
+Claude Code renews that token as you use it, and Claudius sends one tiny message through it if the token runs out, so this is normally invisible. If you are ever signed out, the menu-bar item turns into a red **!**, one notification says so, and the panel offers a **Sign in** button that opens Terminal running `claude auth login` — Anthropic's own login flow does the work, and Claudius picks the new token up automatically.
 
 </details>
 

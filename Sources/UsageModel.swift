@@ -49,9 +49,10 @@ final class UsageModel: ObservableObject {
     /// The last reading of every limit, including ones a local reading leaves out,
     /// so what changed meanwhile still alerts when that limit is read again.
     private var lastSeen: [String: UsageWindow] = [:]
-    /// The two backend calls, replaceable so tests never reach the real one.
-    var readUsage: () -> FetchResult = { UsageModel.runCLI() }
-    var requestAnchor: (_ force: Bool) -> (AnchorOutcome, String) = { UsageModel.runAnchor(force: $0) }
+    /// The two backend calls. A model that isn't live has neither, so nothing it
+    /// does can read the real sign-in or send a real message.
+    var readUsage: () -> FetchResult = { .failure("not live") }
+    var requestAnchor: (_ force: Bool) -> (AnchorOutcome, String) = { _ in (.failed, "not live") }
     /// Holds "already alerted for this lapse" across launches, so a relaunch while
     /// still signed out stays quiet.
     private let store: UserDefaults
@@ -97,6 +98,8 @@ final class UsageModel: ObservableObject {
         self.history = history
         self.store = store
         guard live else { return }
+        readUsage = { Self.runCLI() }
+        requestAnchor = { Self.runAnchor(force: $0) }
         Notifier.shared.start(requestingAccess: alerts)
         signedOutAlert = { Notifier.shared.signedOut() }
         limitAlerts = { Notifier.shared.compare(old: $0, new: $1) }
@@ -236,13 +239,17 @@ final class UsageModel: ObservableObject {
         return out
     }
 
+    /// Whether usage has been read on this Mac. Without that nobody was signed out:
+    /// Claude Code isn't signed in yet, or runs on an API key.
+    private var everRead: Bool { !history.points.isEmpty }
+
     /// The menu-bar item in the chosen style, plus the weekly-pace arrow. Drawn on
     /// demand so the label-colored parts follow the menu bar's light or dark look.
     /// Non-template so the colors render.
     var menuBarImage: NSImage {
         // Signed out, the numbers are only the last reading and would pass for live —
         // unless they come from a reading that doesn't need this sign-in.
-        if needsSignIn && localReadAt == nil { return Self.signInImage }
+        if needsSignIn && localReadAt == nil && everRead { return Self.signInImage }
         let s = sessionWindow, w = weeklyWindow
         let h: CGFloat = 22
         let arrow = weeklyArrowSpec
@@ -360,8 +367,8 @@ final class UsageModel: ObservableObject {
                 return
             }
             localReadAt = nil
-            error = Self.friendlyError(message)
             updateSignIn(signedOut: signedOut, proven: false)
+            error = Self.friendlyError(message)
             if tokenExpired { scheduleAutoAnchor() }
         }
     }
@@ -395,7 +402,7 @@ final class UsageModel: ObservableObject {
     private func updateSignIn(signedOut: Bool, proven: Bool) {
         needsSignIn = signedOut
         if signedOut {
-            guard !store.bool(forKey: Self.signInAlertedKey) else { return }
+            guard everRead, !store.bool(forKey: Self.signInAlertedKey) else { return }
             store.set(true, forKey: Self.signInAlertedKey)
             if alerts && !alertedElsewhere() { signedOutAlert?() }
         } else if proven {
@@ -473,7 +480,9 @@ final class UsageModel: ObservableObject {
             guard let self else { return }
             var (outcome, message) = self.requestAnchor(false)
             if outcome == .failed, Self.isTokenExpired(message) {
-                (outcome, message) = DispatchQueue.main.sync(execute: { self.noKnownWindow() })
+                // Not during a read either, which may be sending that message itself.
+                (outcome, message) = DispatchQueue.main.sync(execute: {
+                    !self.isFetching && self.noKnownWindow() })
                     ? self.requestAnchor(true) : (.skipped, "5h limit already running")
             }
             DispatchQueue.main.async {
@@ -713,15 +722,20 @@ final class UsageModel: ObservableObject {
         return s
     }
 
+    /// With --auto-refresh an expired sign-in gets one tiny message, so that Claude
+    /// Code renews it. Not beside Pilot, whose own calls and readings cover that.
+    static func usageArguments(besidePilot: Bool) -> [String] {
+        besidePilot ? ["--json"] : ["--json", "--auto-refresh"]
+    }
+
     private static func runCLI() -> FetchResult {
         guard FileManager.default.isExecutableFile(atPath: cliPath) else {
             return .failure("claude-usage not found at \(cliPath)")
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: cliPath)
-        // No --auto-refresh: only Claude Code itself may renew its sign-in, and an
-        // older backend would still renew on that flag.
-        proc.arguments = ["--json"]
+        proc.arguments = usageArguments(
+            besidePilot: FileManager.default.fileExists(atPath: LocalReading.pilotFolder))
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + NSHomeDirectory() + "/.local/bin"
         proc.environment = env
