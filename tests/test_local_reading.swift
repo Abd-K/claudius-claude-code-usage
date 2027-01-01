@@ -201,6 +201,9 @@ enum LocalReadingTests {
               "limit alerts carry across a local reading")
         model.limitAlerts = nil
 
+        check(model.requestAnchor(true) == (.failed, "not live"), "a model that isn't live sends nothing")
+        if case .failure("not live") = model.readUsage() {} else { check(false, "nor reads the real usage") }
+
         // --- Auto-anchor ---
 
         // The backend refuses a plain request while the token is expired, as the
@@ -284,6 +287,53 @@ enum LocalReadingTests {
                 settle()
                 check(blindCalls().contains(true) == sends, "nothing known, \(hours) h after a request")
             }
+        }
+
+        // Only where Pilot isn't may the backend have Claude Code renew the sign-in.
+        check(UsageModel.usageArguments(besidePilot: true) == ["--json"], "beside Pilot nothing renews")
+        check(UsageModel.usageArguments(besidePilot: false) == ["--json", "--auto-refresh"], "elsewhere it may")
+
+        // A read under way may be sending that very message: no second one.
+        do {
+            let (m, calls, _) = opener(freshStore())
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.isFetching = true
+            m.apply(out, at: now)
+            settle()
+            check(calls() == [false] && m.probeResult == nil, "nothing is forced during a read")
+            m.isFetching = false
+            m.apply(out, at: now)
+            settle()
+            check(calls() == [false, false, true], "the read's own result brings it")
+        }
+
+        // Nobody was signed out on a Mac where usage was never read.
+        do {
+            put()
+            let unread = UsageHistory(url: dir.appendingPathComponent("unread.json"))
+            let m = UsageModel(live: false, history: unread, store: freshStore())
+            var told = 0
+            m.signedOutAlert = { told += 1 }
+            m.apply(.failure(signOuts[1]), at: now)
+            check(told == 0 && m.menuBarImage.accessibilityDescription == nil, "no alarm before the first reading")
+            check(m.needsSignIn && m.error != nil, "the panel still offers the sign-in")
+            m.apply(live(), at: now)
+            m.apply(.failure(signOuts[1]), at: now)
+            check(told == 1 && m.menuBarImage.accessibilityDescription != nil, "after one, a sign-out shows")
+        }
+
+        // A copy left by an old source install gives way to a newer one.
+        do {
+            func backend(_ name: String, _ body: String) -> String {
+                let path = dir.appendingPathComponent(name).path
+                fm.createFile(atPath: path, contents: Data(body.utf8), attributes: [.posixPermissions: 0o755])
+                return path
+            }
+            let old = backend("old", "def refresh_via_cli(state):"), new = backend("new", "def get_usage():")
+            let other = backend("other", "#"), none = dir.appendingPathComponent("none").path
+            check(Backend.pick([old, new]) == new, "a newer backend is used over an old one")
+            check(Backend.pick([new, other]) == new && Backend.pick([other, new]) == other, "else the first installed")
+            check(Backend.pick([none, old]) == old && Backend.pick([none]) == none, "an old one beats none")
         }
 
         // A newer reading with an open window stops a request already on its way.

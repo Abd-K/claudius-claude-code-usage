@@ -7,9 +7,10 @@ Anthropic's usage endpoint (undocumented; same data the /usage command shows).
 Installed by Claudius (its install.sh replaces only a copy carrying this line,
 or an old one that still renews the sign-in).
 
-It only READS the sign-in: it never renews it, never writes the Keychain and
-keeps no copy. Claude Code renews its own sign-in the next time it is used; a
-second renewer sharing its one-use refresh token can sign the Mac out. What it
+It only READS the sign-in: it never writes the Keychain and keeps no copy.
+Claude Code renews its own sign-in whenever it runs; a second renewer sharing
+its one-use refresh token can sign the Mac out. So with --auto-refresh an
+expired sign-in gets one tiny Claude Code message, and nothing more. What it
 sees of the sign-in is kept in state.json as `signin`: "ok", "expired" (the
 access token ran out with nobody using Claude Code; not signed out) or "out"
 (no record, a cleared one, or one the service refuses).
@@ -66,6 +67,11 @@ BACKOFF_MAX_SECONDS = 30 * 60
 # auto-anchor path.
 ANCHOR_GUARD_SECONDS = 30 * 60
 ANCHOR_RETRY_SECONDS = 2 * 60
+# The message that has Claude Code renew an expired sign-in: the least time
+# between two, and the wait after one that went out and left it expired (an API
+# key in use instead, say), when more of them would only spend usage.
+RENEW_GUARD_SECONDS = 30 * 60
+RENEW_USELESS_SECONDS = 24 * 3600
 # Prompt-cache lifetime we assume for keep-alive. Past this a session is cold and
 # we refuse to warm it — resurrecting a dead cache is a full re-read for nothing.
 CACHE_WARM_TTL = 60 * 60
@@ -233,6 +239,25 @@ def run_claude_probe():
     return True, "ok"
 
 
+def renew_by_message(state):
+    """Run Claude Code once so it renews its own sign-in. Returns whether it ran:
+    one refused for a used-up limit has still renewed it, so the caller looks at
+    the sign-in again rather than at the message."""
+    since = now_utc().timestamp() - state.get("last_renew", 0)
+    if 0 <= since < (RENEW_USELESS_SECONDS if state.get("renew_useless") else RENEW_GUARD_SECONDS):
+        return False
+    state["last_renew"] = now_utc().timestamp()
+    state["renew_useless"] = False
+    save_state(state)
+    ok, _ = run_claude_probe()
+    if ok:
+        # Until a working read says otherwise.
+        state = load_state()
+        state["renew_useless"] = True
+        save_state(state)
+    return True
+
+
 def load_cache():
     try:
         obj = json.loads(CACHE_FILE.read_text())
@@ -276,8 +301,8 @@ def get_usage(auto_refresh, allow_cache=True):
     token_status: "ok" (fresh network read), "cached" (recent cache, no network),
     "stale" (network unavailable, showing older cache), or an error string:
     "no_credentials" and "signin_required" mean signed out and never come with
-    a cached reading; "token_expired" waits for Claude Code to renew it.
-    `auto_refresh` is accepted and ignored: nothing here renews the sign-in.
+    a cached reading; "token_expired" waits for Claude Code to renew it, which
+    `auto_refresh` has it do at once (see renew_by_message).
     """
     state = load_state()
     cached_raw, cached_at = load_cache()
@@ -304,11 +329,13 @@ def get_usage(auto_refresh, allow_cache=True):
     # Check the token BEFORE any backoff short-circuit. The endpoint answers 429
     # (not 401) for an expired token, so a backoff would otherwise deadlock.
     # An expired access token is NOT a sign-out: Claude Code renews it with its
-    # refresh token the next time anything uses it. Nothing here renews it.
+    # refresh token the next time anything uses it.
     if token_expired(creds):
         if auth_status() is False:
             note_signin(state, "out")
             return None, "signin_required", state
+        if auto_refresh and renew_by_message(state):
+            return get_usage(False, allow_cache)
         note_signin(state, "expired")
         return stale_or("token_expired")
 
@@ -338,7 +365,8 @@ def get_usage(auto_refresh, allow_cache=True):
             raw, code, retry_after = fetch_usage(creds["accessToken"])
 
     if raw is not None:
-        if state.get("signin") != "ok":
+        renewed = state.pop("renew_useless", False)
+        if renewed or state.get("signin") != "ok":
             note_signin(state, "ok")
         save_cache(raw)
         if state.get("backoff_until") or state.get("backoff_count"):
@@ -362,6 +390,8 @@ def get_usage(auto_refresh, allow_cache=True):
         delay = retry_after or min(BACKOFF_MAX_SECONDS, BACKOFF_SECONDS * (2 ** (n - 1)))
         state["backoff_until"] = now_utc().timestamp() + delay
         save_state(state)
+    if code == 401 and auto_refresh and renew_by_message(state):
+        return get_usage(False, allow_cache)   # Claude Code renews a refused one too
     if code == 401:
         # Refused with a token that has not expired: revoked, or its refresh
         # spent elsewhere. Signed out, and said at once.
@@ -1001,7 +1031,8 @@ def main():
     ap.add_argument("--window", action="append", default=None,
                     help="only consider this window (session/weekly/fable); repeatable")
     ap.add_argument("--auto-refresh", action="store_true",
-                    help="ignored: Claude Code renews its own sign-in")
+                    help="send one tiny message when the sign-in has expired, so "
+                         "that Claude Code renews it")
     ap.add_argument("--once", action="store_true",
                     help="print a single snapshot instead of the live view")
     ap.add_argument("--live", action="store_true",
@@ -1168,6 +1199,7 @@ def run_anchor(force, json_out):
             if rs and (rs - now_utc()).total_seconds() > 0:
                 done("skipped", f"5h limit already running, {format_reset(sess)}", 3,
                      {"session_percent": sess.get("percent")})
+        state = load_state()   # the read above may have changed it
         last = state.get("last_anchor_attempt", 0)
         guard = ANCHOR_RETRY_SECONDS if state.get("last_anchor_failed") else ANCHOR_GUARD_SECONDS
         if now_utc().timestamp() - last < guard:
