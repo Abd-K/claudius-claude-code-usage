@@ -56,6 +56,8 @@ final class UsageModel: ObservableObject {
     /// still signed out stays quiet.
     private let store: UserDefaults
     private static let signInAlertedKey = "signInAlerted"
+    /// When a request last went out to open a 5-hour window, across launches.
+    private static let anchorSentKey = "anchorSentAt"
     /// Seconds after a window's reset to fire the next anchor.
     private let anchorDelayAfterReset: TimeInterval = 60
     /// Mirrors the CLI's own anchor guard: once it has attempted a probe, no
@@ -79,9 +81,13 @@ final class UsageModel: ObservableObject {
     private var anchorTrouble: String?
     /// When the numbers on screen were read, while they come from `readingElsewhere`.
     private var localReadAt: Date?
-    /// A local reading older than this is still shown but decides nothing about
-    /// opening a 5-hour window.
+    /// A local reading older than this is still shown, but its silence about a
+    /// 5-hour window no longer proves that none is open.
     private let localAnchorAge: TimeInterval = 20 * 60
+    /// True while the last read failed only because the access token ran out.
+    private var tokenExpired = false
+    /// The reset of the last 5-hour window seen open.
+    private var lastOpenReset: Date?
     private static var cliPath: String { Backend.path }
 
     /// `live: false` builds a model that never polls, anchors or alerts — for
@@ -331,6 +337,7 @@ final class UsageModel: ObservableObject {
                     blocked: $0.blocked)
             }
             localReadAt = nil
+            tokenExpired = false
             history.record(fresh, at: now)
             show(fresh, readAt: now)
             // "stale" is an old reading served while the network or the sign-in is
@@ -339,7 +346,8 @@ final class UsageModel: ObservableObject {
             scheduleAutoAnchor()
         case .failure(let message):
             let signedOut = Self.isSignInFailure(message)
-            if signedOut || Self.isTokenExpired(message), let reading = readingElsewhere(now) {
+            tokenExpired = !signedOut && Self.isTokenExpired(message)
+            if signedOut || tokenExpired, let reading = readingElsewhere(now) {
                 localReadAt = reading.at
                 if reading.at > history.points.last?.t ?? .distantPast {
                     history.record(reading.windows, at: reading.at)
@@ -348,12 +356,13 @@ final class UsageModel: ObservableObject {
                 // Usage is still readable, so a sign-out only offers its button: no
                 // alert, and none counted as sent for when this reading runs out.
                 needsSignIn = signedOut
-                scheduleAutoAnchor(at: now)
+                scheduleAutoAnchor()
                 return
             }
             localReadAt = nil
             error = Self.friendlyError(message)
             updateSignIn(signedOut: signedOut, proven: false)
+            if tokenExpired { scheduleAutoAnchor() }
         }
     }
 
@@ -361,6 +370,7 @@ final class UsageModel: ObservableObject {
         if alerts { limitAlerts?(Array(lastSeen.values), fresh) }
         for w in fresh { lastSeen[w.name] = w }
         windows = fresh
+        if let s = openSessionWindow { lastOpenReset = s.resetDate }
         updatedAt = readAt
         error = nil
     }
@@ -421,12 +431,11 @@ final class UsageModel: ObservableObject {
     /// one missed reset ended the chain for good. That same poll is now the
     /// safety net rather than the thing that breaks it, which also covers a timer
     /// lost to sleep or to a fetch that failed.
-    func scheduleAutoAnchor(at now: Date = Date()) {
+    func scheduleAutoAnchor() {
         anchorTimer?.invalidate()
         anchorTimer = nil
         guard autoAnchor else { clearAnchorRetry(); clearAnchorHold(); return }
-        let tooOld = localReadAt.map { now.timeIntervalSince($0) > localAnchorAge } ?? false
-        guard !tooOld, let s = openSessionWindow, let reset = s.resetDate else {
+        guard let s = openSessionWindow, let reset = s.resetDate else {
             maybeAutoAnchor()
             return
         }
@@ -446,11 +455,14 @@ final class UsageModel: ObservableObject {
     /// with backoff.
     /// `ignoringHold` is for the backoff retry, which owns the hold it is waiting
     /// out; every other caller must respect it.
-    /// On a local reading the CLI can't read usage and refuses every attempt, so
-    /// none is made: the first working read picks the chain up again.
+    ///
+    /// With the access token expired the CLI can't read usage and refuses, so the
+    /// request is then forced on what is known here instead. It runs Claude Code,
+    /// which renews its own sign-in as it does for any message. Signed out, nothing
+    /// can be sent, and none is tried while local readings stand in.
     func maybeAutoAnchor(ignoringHold: Bool = false) {
         guard autoAnchor, !autoAnchorInFlight, !isProbing else { return }
-        guard localReadAt == nil else {
+        guard tokenExpired ? noKnownWindow() : localReadAt == nil else {
             if anchorTrouble != nil { clearAnchorHold() }
             clearAnchorRetry()
             return
@@ -459,11 +471,16 @@ final class UsageModel: ObservableObject {
         autoAnchorInFlight = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let (outcome, message) = self.requestAnchor(false)
+            var (outcome, message) = self.requestAnchor(false)
+            if outcome == .failed, Self.isTokenExpired(message) {
+                (outcome, message) = DispatchQueue.main.sync(execute: { self.noKnownWindow() })
+                    ? self.requestAnchor(true) : (.skipped, "5h limit already running")
+            }
             DispatchQueue.main.async {
                 self.autoAnchorInFlight = false
                 switch outcome {
                 case .sent:
+                    self.store.set(Date(), forKey: Self.anchorSentKey)
                     self.probeResult = "✓ auto: " + message
                     self.clearAnchorRetry()
                     // The CLI has just stamped its guard, so asking again before
@@ -479,6 +496,20 @@ final class UsageModel: ObservableObject {
                 self.fetch()
             }
         }
+    }
+
+    /// Stands in for the CLI's own check while it can't read usage: false when a
+    /// 5-hour window is known to be open, or when one opened by the last request
+    /// may still be.
+    private func noKnownWindow(at now: Date = Date()) -> Bool {
+        let reading = readingElsewhere(now)
+        let resets = [reading?.windows.first { $0.name == "session" }?.resetDate, lastOpenReset]
+            .compactMap { $0 }
+        if resets.contains(where: { $0 > now }) { return false }
+        guard let sent = store.object(forKey: Self.anchorSentKey) as? Date else { return true }
+        if resets.contains(where: { $0 > sent }) { return true }   // that window has ended
+        let proven = reading.map { now.timeIntervalSince($0.at) <= localAnchorAge } ?? false
+        return now.timeIntervalSince(sent) >= (proven ? anchorGuardSeconds : 5 * 3600)
     }
 
     private func clearAnchorRetry() {
@@ -543,6 +574,7 @@ final class UsageModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isProbing = false
+                if outcome == .sent { self.store.set(Date(), forKey: Self.anchorSentKey) }
                 self.probeResult = (outcome == .sent ? "✓ " : "✗ ") + message
                 // A forced run stamps the CLI's guard whether or not the probe
                 // landed, so auto-anchoring has to wait it out either way.

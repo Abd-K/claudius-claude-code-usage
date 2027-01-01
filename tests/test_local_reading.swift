@@ -2,7 +2,7 @@ import Foundation
 
 /// Pilot's own readings stand in while the sign-in can't read usage, its access
 /// token expired or its login gone: only recent and well-formed ones, and without
-/// an alert or a request from the auto-anchor.
+/// an alert. The auto-anchor keeps its chain going meanwhile, once per window.
 enum LocalReadingTests {
     static func run(in dir: URL) {
         let fm = FileManager.default
@@ -111,13 +111,8 @@ enum LocalReadingTests {
         let history = UsageHistory(url: dir.appendingPathComponent("history.json"))
         let model = UsageModel(live: false, history: history, store: store)
         var alerts = 0
-        var requests = 0
-        var anchorAnswer: (AnchorOutcome, String) = (.sent, "ok")
-        var nextRead: FetchResult = .failure("error: token_expired")
         model.signedOutAlert = { alerts += 1 }
         model.readingElsewhere = { LocalReading.fromPilot(folder: dir.path, now: $0) }
-        model.readUsage = { nextRead }
-        model.requestAnchor = { _ in requests += 1; return anchorAnswer }
         func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.15)) }
 
         let expired = ["error: token_expired",
@@ -208,46 +203,134 @@ enum LocalReadingTests {
 
         // --- Auto-anchor ---
 
-        defer { model.autoAnchor = false }
-        model.apply(.failure(expired[0]), at: now)
-        model.autoAnchor = true
-        settle()
-        check(requests == 0, "no request while the reading shows an open window")
-        check(abs((model.nextAnchor ?? .distantPast).timeIntervalSince(now) - 3660) < 2,
-              "the next one waits for that window's reset")
+        // The backend refuses a plain request while the token is expired, as the
+        // real one does; a forced one gets `answer`.
+        let refusal: (AnchorOutcome, String) = (.failed, "can't read usage (token_expired)")
+        func opener(_ store: UserDefaults) -> (UsageModel, () -> [Bool], (FetchResult, (AnchorOutcome, String)) -> Void) {
+            let m = UsageModel(live: false, history: history, store: store)
+            var calls: [Bool] = []
+            var read: FetchResult = .failure(expired[0])
+            var answer: (AnchorOutcome, String) = (.sent, "ok")
+            m.readingElsewhere = { LocalReading.fromPilot(folder: dir.path, now: $0) }
+            m.readUsage = { read }
+            m.requestAnchor = { force in
+                calls.append(force)
+                if !force, case .failure = read { return refusal }
+                return answer
+            }
+            return (m, { calls }, { read = $0; answer = $1 })
+        }
+        func freshStore() -> UserDefaults {
+            store.removePersistentDomain(forName: suite)
+            return store
+        }
+        defer { UserDefaults.standard.removeObject(forKey: "autoAnchor") }
+        UserDefaults.standard.set(true, forKey: "autoAnchor")
+        let out = FetchResult.failure(expired[0])
 
-        // Past 20 minutes a reading is still shown but plans nothing.
-        put(limits: limits(at: -21 * 60))
-        model.apply(.failure(expired[0]), at: now)
-        settle()
-        check(model.windows.map(\.percent) == [68, 14] && model.nextAnchor == nil && requests == 0,
-              "an older reading neither plans nor opens a window")
-
-        // An attempt that failed leaves no retry or warning once a window is open.
-        anchorAnswer = (.failed, "can't read usage (token_expired)")
-        put()
-        model.apply(live(0), at: now.addingTimeInterval(-1))
-        settle()
-        check(requests == 1 && model.probeResult?.hasPrefix("retrying") == true, "a failed attempt says so")
-        put(limits: limits())
-        model.apply(.failure(expired[0]), at: now)
-        check(model.probeResult == nil, "an open window takes the retry notice down")
-
-        // Lapsed on a local reading: the backend would refuse, so nothing is asked.
-        put(limits: limits(at: -600, sessionReset: -60))
-        for message in [expired[0], signOuts[0]] {
-            model.apply(.failure(message), at: now)
-            model.maybeAutoAnchor(ignoringHold: true)
+        // A window known to be open is left alone, whatever the reading's age.
+        for age: TimeInterval in [-60, -21 * 60] {
+            let (m, calls, _) = opener(freshStore())
+            put(limits: limits(at: age))
+            m.apply(out, at: now)
+            m.maybeAutoAnchor(ignoringHold: true)
             settle()
-            check(requests == 1 && model.nextAnchor == nil && model.probeResult == nil,
-                  "no attempt that can only fail")
+            check(calls().isEmpty, "no request while the reading shows an open window")
+            check(abs((m.nextAnchor ?? .distantPast).timeIntervalSince(now) - 3660) < 2,
+                  "the next one waits for that window's reset")
         }
 
-        // The sign-in works again: the chain picks up at once.
-        anchorAnswer = (.sent, "ok")
-        nextRead = live()
-        model.apply(live(0), at: now.addingTimeInterval(-1))
-        settle()
-        check(requests == 2, "the first working read opens the window")
+        // It ended: one request goes out, and only one, across polls and a relaunch.
+        do {
+            let kept = freshStore()
+            let (m, calls, _) = opener(kept)
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.apply(out, at: now)
+            settle()
+            check(calls() == [false, true], "an ended window gets its request despite the expired token")
+            check(m.probeResult?.hasPrefix("✓") == true && m.error == nil, "and no warning")
+            for _ in 0..<3 { m.apply(out, at: now); m.maybeAutoAnchor(ignoringHold: true); settle() }
+            check(calls().count == 2, "later polls don't repeat it")
+            let (again, more, _) = opener(kept)
+            again.apply(out, at: now)
+            settle()
+            check(more().isEmpty, "nor does a relaunch")
+            kept.set(now.addingTimeInterval(-31 * 60), forKey: "anchorSentAt")
+            again.apply(out, at: now)
+            settle()
+            check(more() == [false, true], "half an hour on, a fresh reading with no window allows another")
+        }
+
+        // Without Pilot the last window seen decides, then five hours from a request.
+        do {
+            let kept = freshStore()
+            put()
+            let (m, calls, _) = opener(kept)
+            m.apply(live(3600), at: now)
+            m.apply(out, at: now)
+            settle()
+            check(calls().isEmpty && m.error == wording, "no Pilot: the last window seen is still open")
+            let (ended, endedCalls, _) = opener(kept)
+            ended.apply(live(1), at: Date().addingTimeInterval(-0.9))
+            kept.set(now.addingTimeInterval(-4 * 3600), forKey: "anchorSentAt")
+            settle()
+            ended.apply(out, at: Date())
+            settle()
+            check(endedCalls() == [false, true], "no Pilot: that window ended, so a request goes out")
+            for (hours, sends) in [(4.0, false), (5.1, true)] {
+                let (blind, blindCalls, _) = opener(kept)
+                kept.set(now.addingTimeInterval(-hours * 3600), forKey: "anchorSentAt")
+                blind.apply(out, at: now)
+                settle()
+                check(blindCalls().contains(true) == sends, "nothing known, \(hours) h after a request")
+            }
+        }
+
+        // A newer reading with an open window stops a request already on its way.
+        do {
+            let (m, calls, _) = opener(freshStore())
+            put()
+            m.apply(live(0), at: now.addingTimeInterval(-1))
+            put(limits: limits())
+            settle()
+            check(calls() == [false] && m.probeResult == nil, "the last word is the newest reading's")
+        }
+
+        // Signed out nothing can be sent, so nothing is tried over local readings.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            set(.failure(signOuts[0]), (.sent, "ok"))
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.apply(.failure(signOuts[0]), at: now)
+            m.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(calls().isEmpty && m.probeResult == nil, "signed out: no attempt")
+        }
+
+        // A request that fails says so, backs off, and is taken down by a window.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            set(out, (.failed, "offline"))
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.apply(out, at: now)
+            settle()
+            check(m.probeResult?.hasPrefix("retrying") == true, "a failed request says so")
+            m.apply(out, at: now)
+            settle()
+            check(calls() == [false, true], "and waits before the next try")
+            put(limits: limits())
+            m.apply(out, at: now)
+            check(m.probeResult == nil, "an open window takes the notice down")
+        }
+
+        // With a working sign-in the backend still decides, unforced.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            set(live(), (.sent, "ok"))
+            put()
+            m.apply(live(0), at: now.addingTimeInterval(-1))
+            settle()
+            check(calls() == [false], "a working read leaves the check to the backend")
+        }
     }
 }
