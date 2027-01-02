@@ -363,9 +363,12 @@ final class UsageModel: ObservableObject {
                 // Usage is still readable, so a sign-out only offers its button: no
                 // alert, and none counted as sent for when this reading runs out.
                 needsSignIn = signedOut
+                if signedOut { showAnchorTrouble(nil) }
                 scheduleAutoAnchor()
                 return
             }
+            // What was being retried over that reading has nothing to go by now.
+            if signedOut && localReadAt != nil { clearAnchorRetry() }
             localReadAt = nil
             updateSignIn(signedOut: signedOut, proven: false)
             error = Self.friendlyError(message)
@@ -465,11 +468,14 @@ final class UsageModel: ObservableObject {
     ///
     /// With the access token expired the CLI can't read usage and refuses, so the
     /// request is then forced on what is known here instead. It runs Claude Code,
-    /// which renews its own sign-in as it does for any message. Signed out, nothing
-    /// can be sent, and none is tried while local readings stand in.
+    /// which renews its own sign-in as it does for any message. Signed out it is
+    /// forced too, but only while a local reading stands in; whether it can then
+    /// be sent is the CLI's business, and one that can't is retried without a word.
     func maybeAutoAnchor(ignoringHold: Bool = false) {
         guard autoAnchor, !autoAnchorInFlight, !isProbing else { return }
-        guard tokenExpired ? noKnownWindow() : localReadAt == nil else {
+        let signedOut = needsSignIn && localReadAt != nil
+        guard signedOut ? readingElsewhere(Date()) != nil && noKnownWindow()
+                        : !tokenExpired || noKnownWindow() else {
             if anchorTrouble != nil { clearAnchorHold() }
             clearAnchorRetry()
             return
@@ -479,11 +485,16 @@ final class UsageModel: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             var (outcome, message) = self.requestAnchor(false)
+            var quietly = signedOut
             if outcome == .failed, Self.isTokenExpired(message) {
                 // Not during a read either, which may be sending that message itself.
                 (outcome, message) = DispatchQueue.main.sync(execute: {
                     !self.isFetching && self.noKnownWindow() })
                     ? self.requestAnchor(true) : (.skipped, "5h limit already running")
+            } else if outcome == .failed, Self.isSignInFailure(message),
+                      let forced = self.anchorSignedOut() {
+                (outcome, message) = forced
+                quietly = true
             }
             DispatchQueue.main.async {
                 self.autoAnchorInFlight = false
@@ -499,12 +510,35 @@ final class UsageModel: ObservableObject {
                 case .skipped:
                     self.clearAnchorRetry()
                     self.applyAnchorHold(from: message)
+                    // Signed out, the fetch below may not show that window.
+                    if quietly && self.anchorHoldUntil == nil { self.holdAnchor(for: self.anchorGuardSeconds) }
                 case .failed:
-                    self.scheduleAnchorRetry(reason: message)
+                    self.scheduleAnchorRetry(reason: message, quietly: quietly)
                 }
                 self.fetch()
             }
         }
+    }
+
+    /// The forced request while signed out, off the main thread; nil when no local
+    /// reading stands in. It counts as sent from before it goes, so a relaunch
+    /// meanwhile can't send a second, and still does if it timed out: it may have
+    /// gone through.
+    private func anchorSignedOut() -> (AnchorOutcome, String)? {
+        let before = store.object(forKey: Self.anchorSentKey)
+        let clear: Bool? = DispatchQueue.main.sync {
+            guard readingElsewhere(Date()) != nil else { return nil }
+            guard noKnownWindow() else { return false }
+            store.set(Date(), forKey: Self.anchorSentKey)
+            return true
+        }
+        guard let clear else { return nil }
+        guard clear else { return (.skipped, "5h limit already running") }
+        let (outcome, message) = requestAnchor(true)
+        if outcome != .sent, !message.contains("timed out") {
+            store.set(before, forKey: Self.anchorSentKey)
+        }
+        return (outcome, message)
     }
 
     /// Stands in for the CLI's own check while it can't read usage: false when a
@@ -525,13 +559,13 @@ final class UsageModel: ObservableObject {
         anchorRetries = 0
         anchorRetryTimer?.invalidate()
         anchorRetryTimer = nil
-        if let trouble = anchorTrouble, probeResult == trouble { probeResult = nil }
-        anchorTrouble = nil
+        showAnchorTrouble(nil)
     }
 
-    private func showAnchorTrouble(_ text: String) {
+    private func showAnchorTrouble(_ text: String?) {
+        if let old = anchorTrouble, probeResult == old { probeResult = nil }
         anchorTrouble = text
-        probeResult = text
+        if let text { probeResult = text }
     }
 
     private func clearAnchorHold() { anchorHoldUntil = nil }
@@ -556,18 +590,18 @@ final class UsageModel: ObservableObject {
     /// so a transient network drop doesn't cost you the whole window. The backoff
     /// is also held on the poll: a failed attempt ends in a fetch, and without the
     /// hold that fetch would find no open window and attempt again at once.
-    private func scheduleAnchorRetry(reason: String) {
+    private func scheduleAnchorRetry(reason: String, quietly: Bool) {
         anchorRetryTimer?.invalidate()
         guard autoAnchor, anchorRetries < maxAnchorRetries else {
             clearAnchorRetry()
             holdAnchor(for: anchorGuardSeconds)   // out of retries: stop hammering
-            showAnchorTrouble("auto-refresh gave up (\(reason)) — will try again later")
+            if !quietly { showAnchorTrouble("auto-refresh gave up (\(reason)) — will try again later") }
             return
         }
         anchorRetries += 1
         let delay = min(15 * 60, 60 * pow(2, Double(anchorRetries)))
         holdAnchor(for: delay)
-        showAnchorTrouble("retrying anchor in \(Int(delay / 60))m (\(reason))")
+        showAnchorTrouble(quietly ? nil : "retrying anchor in \(Int(delay / 60))m (\(reason))")
         anchorRetryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             self?.maybeAutoAnchor(ignoringHold: true)
         }

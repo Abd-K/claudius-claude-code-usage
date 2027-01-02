@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Pilot's own readings stand in while the sign-in can't read usage, its access
@@ -206,9 +207,8 @@ enum LocalReadingTests {
 
         // --- Auto-anchor ---
 
-        // The backend refuses a plain request while the token is expired, as the
-        // real one does; a forced one gets `answer`.
-        let refusal: (AnchorOutcome, String) = (.failed, "can't read usage (token_expired)")
+        // The backend refuses a plain request while it can't read usage, as the real
+        // one does; a forced one gets `answer`.
         func opener(_ store: UserDefaults) -> (UsageModel, () -> [Bool], (FetchResult, (AnchorOutcome, String)) -> Void) {
             let m = UsageModel(live: false, history: history, store: store)
             var calls: [Bool] = []
@@ -218,7 +218,9 @@ enum LocalReadingTests {
             m.readUsage = { read }
             m.requestAnchor = { force in
                 calls.append(force)
-                if !force, case .failure = read { return refusal }
+                if !force, case .failure(let why) = read {
+                    return (.failed, "can't read usage (\(why.replacingOccurrences(of: "error: ", with: "")))")
+                }
                 return answer
             }
             return (m, { calls }, { read = $0; answer = $1 })
@@ -346,15 +348,211 @@ enum LocalReadingTests {
             check(calls() == [false] && m.probeResult == nil, "the last word is the newest reading's")
         }
 
-        // Signed out nothing can be sent, so nothing is tried over local readings.
-        do {
-            let (m, calls, set) = opener(freshStore())
-            set(.failure(signOuts[0]), (.sent, "ok"))
+        // Signed out, a reading with no open window gets one forced request, and only
+        // one, across polls and a relaunch. The sign-in stays offered, without alarm.
+        for message in signOuts.prefix(2) {
+            let gone = FetchResult.failure(message)
+            let kept = freshStore()
+            let (m, calls, set) = opener(kept)
+            var told = 0
+            m.signedOutAlert = { told += 1 }
+            set(gone, (.sent, "ok"))
             put(limits: limits(at: -600, sessionReset: -60))
-            m.apply(.failure(signOuts[0]), at: now)
+            m.apply(gone, at: now)
+            settle()
+            check(calls() == [false, true], "\(message): an ended window gets its request")
+            check(m.probeResult?.hasPrefix("✓") == true && m.error == nil && m.needsSignIn && told == 0,
+                  "\(message): said as ever, the sign-in still offered")
+            for _ in 0..<3 { m.apply(gone, at: now); m.maybeAutoAnchor(ignoringHold: true); settle() }
+            check(calls().count == 2, "\(message): later polls don't repeat it")
+            let (again, more, setAgain) = opener(kept)
+            setAgain(gone, (.sent, "ok"))
+            again.apply(gone, at: now)
+            again.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(more().isEmpty, "\(message): nor does a relaunch")
+            put(limits: limits(at: -21 * 60, sessionReset: -60))
+            kept.set(now.addingTimeInterval(-31 * 60), forKey: "anchorSentAt")
+            again.apply(gone, at: now)
+            settle()
+            check(more().isEmpty, "\(message): nor an old reading half an hour on")
+            put(limits: limits(at: -600, sessionReset: -60))
+            again.apply(gone, at: now)
+            settle()
+            check(more() == [false, true], "\(message): a fresh one with no window allows another")
+        }
+        let gone = FetchResult.failure(signOuts[0])
+
+        // Signed out with a window open: nothing, until a minute past its reset.
+        for age: TimeInterval in [-60, -21 * 60] {
+            let (m, calls, set) = opener(freshStore())
+            set(gone, (.sent, "ok"))
+            put(limits: limits(at: age))
+            m.apply(gone, at: now)
             m.maybeAutoAnchor(ignoringHold: true)
             settle()
-            check(calls().isEmpty && m.probeResult == nil, "signed out: no attempt")
+            check(calls().isEmpty, "signed out: no request while a window is open")
+            check(abs((m.nextAnchor ?? .distantPast).timeIntervalSince(now) - 3660) < 2,
+                  "signed out: the next one waits for its reset")
+        }
+
+        // Signed out without a usable reading: never forced, and it shows as ever.
+        for old in [nil, limits(at: -46 * 60, sessionReset: -60)] {
+            let (m, calls, set) = opener(freshStore())
+            var told = 0
+            m.signedOutAlert = { told += 1 }
+            set(gone, (.sent, "ok"))
+            put(limits: old)
+            m.apply(gone, at: now)
+            settle()
+            check(calls().isEmpty && m.probeResult == nil, "no Pilot: signed out asks for nothing")
+            m.maybeAutoAnchor()
+            settle()
+            check(calls() == [false], "no Pilot: a timer's request is not forced")
+            check(m.needsSignIn && m.error?.contains("sign-in needed") == true && told == 1
+                  && m.menuBarImage.accessibilityDescription == "Claude Code sign-in needed",
+                  "no Pilot: the mark, the button and one alert")
+        }
+
+        // A backend that can't send while signed out: the usual backoff, in silence.
+        do {
+            let kept = freshStore()
+            let (m, calls, set) = opener(kept)
+            var told = 0, said: [String] = []
+            m.signedOutAlert = { told += 1 }
+            let watch = m.$probeResult.sink { if let text = $0 { said.append(text) } }
+            defer { watch.cancel() }
+            set(gone, (.failed, "probe exit 1"))
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.apply(gone, at: now)
+            settle()
+            for _ in 0..<3 { m.apply(gone, at: now); m.maybeAutoAnchor(); settle() }
+            check(calls() == [false, true], "refused: polls wait for the retry")
+            check(kept.object(forKey: "anchorSentAt") == nil, "refused: not counted as sent")
+            for _ in 0..<6 {   // the retries, without their minutes
+                m.maybeAutoAnchor(ignoringHold: true)
+                settle()
+            }
+            check(calls().count == 14, "refused: each retry is one request")
+            for _ in 0..<3 { m.apply(gone, at: now); m.maybeAutoAnchor(); settle() }
+            check(calls().count == 14, "refused: then it holds")
+            check(said.isEmpty && m.error == nil && told == 0, "refused: no text, not even briefly, and no alert")
+            put()
+            m.apply(gone, at: now)
+            settle()
+            check(calls().count == 14 && said.isEmpty && told == 1,
+                  "refused, then no reading: only the sign-out shows")
+        }
+
+        // Trouble from before the login went is not left in the panel.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            set(out, (.failed, "offline"))
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.apply(out, at: now)
+            settle()
+            check(m.probeResult?.hasPrefix("retrying") == true, "trouble while signed in shows")
+            set(gone, (.sent, "ok"))
+            m.apply(gone, at: now)
+            settle()
+            check(m.probeResult == nil && calls().count == 2, "the sign-out takes it down and keeps the wait")
+        }
+
+        // A request that timed out may have gone through, so it counts as sent.
+        do {
+            let kept = freshStore()
+            let (m, calls, set) = opener(kept)
+            set(gone, (.failed, "probe timed out"))
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.apply(gone, at: now)
+            settle()
+            m.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            let (again, more, setAgain) = opener(kept)
+            setAgain(gone, (.sent, "ok"))
+            again.apply(gone, at: now)
+            settle()
+            check(calls() == [false, true] && more().isEmpty && m.probeResult == nil,
+                  "a timed-out request is not repeated")
+        }
+
+        // A relaunch while the request is still on its way sends no second one.
+        do {
+            let kept = freshStore()
+            let (m, _, _) = opener(kept)
+            let (again, more, setAgain) = opener(kept)
+            setAgain(gone, (.sent, "ok"))
+            var forced = 0
+            m.readUsage = { gone }
+            m.requestAnchor = { force in
+                guard force else { return (.failed, "can't read usage (no_credentials)") }
+                forced += 1
+                DispatchQueue.main.sync { again.apply(gone, at: now) }
+                Thread.sleep(forTimeInterval: 0.05)
+                return (.sent, "ok")
+            }
+            put(limits: limits(at: -600, sessionReset: -60))
+            m.apply(gone, at: now)
+            settle()
+            settle()
+            check(forced == 1 && more().isEmpty, "a relaunch mid-request sends nothing")
+        }
+
+        // The login ends as the window does: one request, whichever comes first.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            put(limits: limits(at: -600, sessionReset: -60))
+            set(gone, (.sent, "ok"))
+            m.apply(live(0), at: now.addingTimeInterval(-1))   // the last read that worked
+            settle()
+            check(calls() == [false, true] && m.needsSignIn && m.error == nil, "login gone at the reset: sent once")
+            m.apply(gone, at: now)
+            m.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(calls().count == 2, "and not again")
+
+            let (sent, sentCalls, setSent) = opener(freshStore())
+            setSent(live(0), (.sent, "ok"))
+            sent.apply(live(0), at: now.addingTimeInterval(-1))
+            settle()
+            setSent(gone, (.sent, "ok"))
+            sent.apply(gone, at: now)
+            sent.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(sentCalls() == [false], "login gone just after a request: no second one")
+        }
+
+        // Nor without Pilot, where the login going turns into the usual sign-out.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            put()
+            set(gone, (.sent, "ok"))
+            m.apply(live(0), at: now.addingTimeInterval(-1))
+            settle()
+            check(calls() == [false] && m.needsSignIn && m.error != nil, "no Pilot: nothing is forced at the reset")
+        }
+
+        // The readings stop during a sleep: a retry due on waking asks for nothing.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            put(limits: limits(at: -600, sessionReset: -60))
+            set(gone, (.failed, "probe exit 1"))
+            m.apply(gone, at: now)
+            settle()
+            put()
+            m.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(calls() == [false, true] && m.probeResult == nil, "signed out: no request once the reading is gone")
+        }
+
+        // A backend that calls it running, unseen here, is not asked again at once.
+        do {
+            let (m, calls, set) = opener(freshStore())
+            put(limits: limits(at: -600, sessionReset: -60))
+            set(gone, (.skipped, "5h limit already running"))
+            m.apply(gone, at: now)
+            settle()
+            check(calls() == [false, true] && m.probeResult == nil, "a skipped request waits too")
         }
 
         // A request that fails says so, backs off, and is taken down by a window.
