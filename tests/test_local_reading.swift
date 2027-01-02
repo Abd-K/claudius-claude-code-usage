@@ -209,12 +209,13 @@ enum LocalReadingTests {
 
         // The backend refuses a plain request while it can't read usage, as the real
         // one does; a forced one gets `answer`.
-        func opener(_ store: UserDefaults) -> (UsageModel, () -> [Bool], (FetchResult, (AnchorOutcome, String)) -> Void) {
+        func opener(_ store: UserDefaults, pilot: Bool = true) -> (UsageModel, () -> [Bool], (FetchResult, (AnchorOutcome, String)) -> Void) {
             let m = UsageModel(live: false, history: history, store: store)
             var calls: [Bool] = []
             var read: FetchResult = .failure(expired[0])
             var answer: (AnchorOutcome, String) = (.sent, "ok")
             m.readingElsewhere = { LocalReading.fromPilot(folder: dir.path, now: $0) }
+            m.besidePilot = { pilot }
             m.readUsage = { read }
             m.requestAnchor = { force in
                 calls.append(force)
@@ -396,13 +397,13 @@ enum LocalReadingTests {
                   "signed out: the next one waits for its reset")
         }
 
-        // Signed out without a usable reading: never forced, and it shows as ever.
-        for old in [nil, limits(at: -46 * 60, sessionReset: -60)] {
-            let (m, calls, set) = opener(freshStore())
+        // Signed out without Pilot: never forced, and it shows as ever.
+        do {
+            let (m, calls, set) = opener(freshStore(), pilot: false)
             var told = 0
             m.signedOutAlert = { told += 1 }
             set(gone, (.sent, "ok"))
-            put(limits: old)
+            put()
             m.apply(gone, at: now)
             settle()
             check(calls().isEmpty && m.probeResult == nil, "no Pilot: signed out asks for nothing")
@@ -414,8 +415,68 @@ enum LocalReadingTests {
                   "no Pilot: the mark, the button and one alert")
         }
 
-        // A backend that can't send while signed out: the usual backoff, in silence.
+        // Beside Pilot with everything idle, so no fresh reading: one request per
+        // window all the same, and the sign-out shows and alerts as ever.
+        for old in [nil, limits(at: -46 * 60, sessionReset: -60)] {
+            let kept = freshStore()
+            let (m, calls, set) = opener(kept)
+            var told = 0
+            m.signedOutAlert = { told += 1 }
+            func marked() -> Bool {
+                m.needsSignIn && m.error?.contains("sign-in needed") == true && told == 1
+                    && m.menuBarImage.accessibilityDescription == "Claude Code sign-in needed"
+            }
+            set(gone, (.sent, "ok"))
+            put(limits: old)
+            m.apply(gone, at: now)
+            check(marked(), "idle: the mark, the button and one alert")
+            settle()
+            check(calls() == [false, true], "idle: nothing known open, so a request goes out")
+            for _ in 0..<3 { m.apply(gone, at: now); m.maybeAutoAnchor(ignoringHold: true); settle() }
+            check(calls().count == 2 && marked(), "idle: later polls don't repeat it, nor the alert")
+            for (hours, sends) in [(0.0, false), (0.6, false), (4.9, false), (5.1, true)] {
+                let (again, more, setAgain) = opener(kept)
+                setAgain(gone, (.sent, "ok"))
+                kept.set(now.addingTimeInterval(-hours * 3600), forKey: "anchorSentAt")
+                again.apply(gone, at: now)
+                settle()
+                check(more() == (sends ? [false, true] : []), "idle: relaunched \(hours) h after a request")
+            }
+        }
+
+        // Idle, the last window seen decides first: it is waited out, then followed.
         do {
+            let kept = freshStore()
+            let (m, calls, set) = opener(kept)
+            set(gone, (.sent, "ok"))
+            put(limits: limits())
+            m.apply(gone, at: now)
+            put()
+            m.apply(gone, at: now)
+            m.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(calls().isEmpty, "idle: no request while the last window seen is open")
+            check(abs((m.nextAnchor ?? .distantPast).timeIntervalSince(now) - 3660) < 2,
+                  "idle: the next one waits for its reset")
+
+            let (ended, endedCalls, setEnded) = opener(kept)
+            setEnded(live(1), (.sent, "ok"))
+            ended.apply(live(1), at: Date().addingTimeInterval(-0.9))
+            kept.set(now.addingTimeInterval(-4 * 3600), forKey: "anchorSentAt")
+            settle()
+            setEnded(gone, (.sent, "ok"))
+            ended.apply(gone, at: Date())
+            settle()
+            check(endedCalls() == [false, true], "idle: that window ended, so a request goes out")
+            ended.apply(gone, at: Date())
+            ended.maybeAutoAnchor(ignoringHold: true)
+            settle()
+            check(endedCalls().count == 2, "idle: once")
+        }
+
+        // A backend that can't send while signed out: the usual backoff, in silence,
+        // whether or not a reading stands in.
+        for idle in [false, true] {
             let kept = freshStore()
             let (m, calls, set) = opener(kept)
             var told = 0, said: [String] = []
@@ -423,7 +484,7 @@ enum LocalReadingTests {
             let watch = m.$probeResult.sink { if let text = $0 { said.append(text) } }
             defer { watch.cancel() }
             set(gone, (.failed, "probe exit 1"))
-            put(limits: limits(at: -600, sessionReset: -60))
+            put(limits: idle ? nil : limits(at: -600, sessionReset: -60))
             m.apply(gone, at: now)
             settle()
             for _ in 0..<3 { m.apply(gone, at: now); m.maybeAutoAnchor(); settle() }
@@ -436,7 +497,8 @@ enum LocalReadingTests {
             check(calls().count == 14, "refused: each retry is one request")
             for _ in 0..<3 { m.apply(gone, at: now); m.maybeAutoAnchor(); settle() }
             check(calls().count == 14, "refused: then it holds")
-            check(said.isEmpty && m.error == nil && told == 0, "refused: no text, not even briefly, and no alert")
+            check(said.isEmpty && (m.error == nil) == !idle && told == (idle ? 1 : 0),
+                  "refused: no text, not even briefly, and no alert of its own")
             put()
             m.apply(gone, at: now)
             settle()
@@ -445,13 +507,14 @@ enum LocalReadingTests {
         }
 
         // Trouble from before the login went is not left in the panel.
-        do {
+        for idle in [false, true] {
             let (m, calls, set) = opener(freshStore())
             set(out, (.failed, "offline"))
             put(limits: limits(at: -600, sessionReset: -60))
             m.apply(out, at: now)
             settle()
             check(m.probeResult?.hasPrefix("retrying") == true, "trouble while signed in shows")
+            if idle { put() }
             set(gone, (.sent, "ok"))
             m.apply(gone, at: now)
             settle()
@@ -459,11 +522,11 @@ enum LocalReadingTests {
         }
 
         // A request that timed out may have gone through, so it counts as sent.
-        do {
+        for idle in [false, true] {
             let kept = freshStore()
             let (m, calls, set) = opener(kept)
             set(gone, (.failed, "probe timed out"))
-            put(limits: limits(at: -600, sessionReset: -60))
+            put(limits: idle ? nil : limits(at: -600, sessionReset: -60))
             m.apply(gone, at: now)
             settle()
             m.maybeAutoAnchor(ignoringHold: true)
@@ -477,7 +540,7 @@ enum LocalReadingTests {
         }
 
         // A relaunch while the request is still on its way sends no second one.
-        do {
+        for idle in [false, true] {
             let kept = freshStore()
             let (m, _, _) = opener(kept)
             let (again, more, setAgain) = opener(kept)
@@ -491,7 +554,7 @@ enum LocalReadingTests {
                 Thread.sleep(forTimeInterval: 0.05)
                 return (.sent, "ok")
             }
-            put(limits: limits(at: -600, sessionReset: -60))
+            put(limits: idle ? nil : limits(at: -600, sessionReset: -60))
             m.apply(gone, at: now)
             settle()
             settle()
@@ -522,17 +585,18 @@ enum LocalReadingTests {
             check(sentCalls() == [false], "login gone just after a request: no second one")
         }
 
-        // Nor without Pilot, where the login going turns into the usual sign-out.
-        do {
-            let (m, calls, set) = opener(freshStore())
+        // The same with no fresh reading; without Pilot only the usual sign-out.
+        for pilot in [true, false] {
+            let (m, calls, set) = opener(freshStore(), pilot: pilot)
             put()
             set(gone, (.sent, "ok"))
             m.apply(live(0), at: now.addingTimeInterval(-1))
             settle()
-            check(calls() == [false] && m.needsSignIn && m.error != nil, "no Pilot: nothing is forced at the reset")
+            check(calls() == (pilot ? [false, true] : [false]) && m.needsSignIn && m.error != nil,
+                  "login gone at the reset: sent once beside Pilot, nothing forced elsewhere")
         }
 
-        // The readings stop during a sleep: a retry due on waking asks for nothing.
+        // Readings that stop while a retry is due don't end the chain, nor add text.
         do {
             let (m, calls, set) = opener(freshStore())
             put(limits: limits(at: -600, sessionReset: -60))
@@ -540,9 +604,13 @@ enum LocalReadingTests {
             m.apply(gone, at: now)
             settle()
             put()
+            set(gone, (.sent, "ok"))
+            m.apply(gone, at: now)
+            settle()
+            check(calls().count == 2 && m.probeResult == nil, "the retry keeps its wait")
             m.maybeAutoAnchor(ignoringHold: true)
             settle()
-            check(calls() == [false, true] && m.probeResult == nil, "signed out: no request once the reading is gone")
+            check(calls() == [false, true, false, true], "and then goes out")
         }
 
         // A backend that calls it running, unseen here, is not asked again at once.

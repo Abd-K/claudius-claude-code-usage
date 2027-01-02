@@ -43,6 +43,9 @@ final class UsageModel: ObservableObject {
     /// A reading another program on this Mac took itself, for when the sign-in's
     /// access token has run out or its login is gone and nothing here can read usage.
     var readingElsewhere: (Date) -> LocalReading? = { _ in nil }
+    /// True on a Mac with Pilot, whose backend may have a way to send while signed
+    /// out. Elsewhere a signed-out Mac is never asked to send.
+    var besidePilot: () -> Bool = { false }
     /// Weighs each reading against the last for the limit alerts. Nil in a model
     /// that isn't live.
     var limitAlerts: ((_ old: [UsageWindow], _ new: [UsageWindow]) -> Void)?
@@ -105,6 +108,7 @@ final class UsageModel: ObservableObject {
         limitAlerts = { Notifier.shared.compare(old: $0, new: $1) }
         alertedElsewhere = { SignInWatchers.pilotRunning() }
         readingElsewhere = { LocalReading.fromPilot(now: $0) }
+        besidePilot = { LocalReading.pilotInstalled }
         fetch()
         timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
             self?.fetch()
@@ -367,12 +371,12 @@ final class UsageModel: ObservableObject {
                 scheduleAutoAnchor()
                 return
             }
-            // What was being retried over that reading has nothing to go by now.
-            if signedOut && localReadAt != nil { clearAnchorRetry() }
             localReadAt = nil
             updateSignIn(signedOut: signedOut, proven: false)
             error = Self.friendlyError(message)
-            if tokenExpired { scheduleAutoAnchor() }
+            let signedOutBesidePilot = signedOut && besidePilot()
+            if signedOutBesidePilot { showAnchorTrouble(nil) }
+            if tokenExpired || signedOutBesidePilot { scheduleAutoAnchor() }
         }
     }
 
@@ -469,13 +473,12 @@ final class UsageModel: ObservableObject {
     /// With the access token expired the CLI can't read usage and refuses, so the
     /// request is then forced on what is known here instead. It runs Claude Code,
     /// which renews its own sign-in as it does for any message. Signed out it is
-    /// forced too, but only while a local reading stands in; whether it can then
-    /// be sent is the CLI's business, and one that can't is retried without a word.
+    /// forced too, but only beside Pilot; whether it can then be sent is the CLI's
+    /// business, and one that can't is retried without a word.
     func maybeAutoAnchor(ignoringHold: Bool = false) {
         guard autoAnchor, !autoAnchorInFlight, !isProbing else { return }
-        let signedOut = needsSignIn && localReadAt != nil
-        guard signedOut ? readingElsewhere(Date()) != nil && noKnownWindow()
-                        : !tokenExpired || noKnownWindow() else {
+        let signedOut = needsSignIn && besidePilot()
+        guard !(tokenExpired || signedOut) || noKnownWindow() else {
             if anchorTrouble != nil { clearAnchorHold() }
             clearAnchorRetry()
             return
@@ -520,19 +523,17 @@ final class UsageModel: ObservableObject {
         }
     }
 
-    /// The forced request while signed out, off the main thread; nil when no local
-    /// reading stands in. It counts as sent from before it goes, so a relaunch
-    /// meanwhile can't send a second, and still does if it timed out: it may have
-    /// gone through.
+    /// The forced request while signed out, off the main thread; nil without Pilot.
+    /// It counts as sent from before it goes, so a relaunch meanwhile can't send a
+    /// second, and still does if it timed out: it may have gone through.
     private func anchorSignedOut() -> (AnchorOutcome, String)? {
+        guard besidePilot() else { return nil }
         let before = store.object(forKey: Self.anchorSentKey)
-        let clear: Bool? = DispatchQueue.main.sync {
-            guard readingElsewhere(Date()) != nil else { return nil }
+        let clear = DispatchQueue.main.sync {
             guard noKnownWindow() else { return false }
             store.set(Date(), forKey: Self.anchorSentKey)
             return true
         }
-        guard let clear else { return nil }
         guard clear else { return (.skipped, "5h limit already running") }
         let (outcome, message) = requestAnchor(true)
         if outcome != .sent, !message.contains("timed out") {
@@ -769,7 +770,7 @@ final class UsageModel: ObservableObject {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: cliPath)
         proc.arguments = usageArguments(
-            besidePilot: FileManager.default.fileExists(atPath: LocalReading.pilotFolder))
+            besidePilot: LocalReading.pilotInstalled)
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + NSHomeDirectory() + "/.local/bin"
         proc.environment = env
@@ -816,6 +817,7 @@ struct LocalReading {
     let windows: [UsageWindow]
 
     static let pilotFolder = NSHomeDirectory() + "/.local/share/pilot-items"
+    static var pilotInstalled: Bool { FileManager.default.fileExists(atPath: pilotFolder) }
     /// As long as the backend shows a reading of its own (CACHE_STALE_SECONDS):
     /// Pilot reads every 20 minutes, with gaps. A clock slightly ahead is still
     /// the same clock.
