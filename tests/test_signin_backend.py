@@ -4,6 +4,7 @@ to, it runs Claude Code once so that Claude Code renews an expired one. All cred
 
 import contextlib
 import io
+import json
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -192,6 +193,32 @@ class SignInTests(unittest.TestCase):
             backend["run_anchor"](False, True)
         self.probe.assert_called_once()
         self.assertNotIn("renew_useless", self.state)
+
+    def anchor(self, force):
+        out = io.StringIO()
+        with patch.dict(backend, log_anchor=lambda _: None), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            backend["run_anchor"](force, True)
+        return stop.exception.code, json.loads(out.getvalue())
+
+    def test_anchor_signed_out_refuses_in_the_words_the_app_knows(self):
+        for keychain, signed_in, word in (([("absent", None)], True, "no_credentials"),
+                                          ([("ok", creds(-1))], False, "signin_required")):
+            self.keychain, self.auth.return_value = keychain, signed_in
+            self.assertEqual(self.anchor(False), (2, {
+                "status": "error", "message": f"can't read usage ({word})"}))
+        self.probe.assert_not_called()
+
+    def test_forced_anchor_signed_out_reports_what_claude_code_did(self):
+        self.keychain = [("absent", None)]
+        self.probe.return_value = (False, "probe exit 1")
+        self.assertEqual(self.anchor(True), (5, {"status": "error", "message": "probe exit 1"}))
+        self.probe.assert_called_once()
+        self.probe.return_value = (True, "ok")
+        code, said = self.anchor(True)
+        self.assertEqual((code, said["status"]), (0, "sent"))
+        self.assertEqual(self.probe.call_count, 2)
+        self.fetch.assert_not_called()
 
     def test_expired_token_when_logged_out_is_signed_out(self):
         self.keychain = [("ok", creds(expires_in_hours=-1))]
